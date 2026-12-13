@@ -7,6 +7,9 @@
     <meta name="description" content="An advanced roleplay companion and DM campaign dashboard featuring real-time sync, narrative editors, grounding lore codex, and AI generation." />
     <meta property="og:title" content="Nyx Roleplay Dashboard" />
     <meta property="og:description" content="An advanced roleplay companion and DM campaign dashboard featuring real-time sync, narrative editors, grounding lore codex, and AI generation." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Lora:ital,wght@0,400..600;1,400..600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
     <style>
       html, body, #root {
         background-color: #020617 !important;
@@ -31,6 +34,14 @@
             return undefined;
           }
         };
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('unhandledrejection', function(event) {
+          const msg = event && event.reason && (event.reason.message || String(event.reason));
+          if (typeof msg === 'string' && (msg.includes('WebSocket closed without opened') || msg.includes('failed to connect to websocket'))) {
+            event.preventDefault();
+          }
+        });
       }
     </script>
   </head>

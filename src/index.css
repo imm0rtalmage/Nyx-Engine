@@ -1,16 +1,49 @@
 @import "tailwindcss";
 
-html, body, #root {
-  background-color: #020617 !important;
-  color: #f8fafc;
-  min-height: 100vh;
-  min-height: 100dvh;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  overscroll-behavior-y: none;
-  -webkit-text-size-adjust: 100%;
-  -webkit-tap-highlight-color: transparent;
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-serif: "Lora", Georgia, Cambria, serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html, body, #root {
+    background-color: #090d16 !important;
+    color: #f1f5f9;
+    font-family: var(--font-sans);
+    width: 100%;
+    max-width: none;
+    min-height: 100vh;
+    min-height: 100dvh;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overscroll-behavior-y: none;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .chat-markdown-body {
+    width: 100%;
+    max-width: none;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  .font-serif-prose {
+    font-family: var(--font-serif);
+    letter-spacing: 0.005em;
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 /* Safe Area Inset Support for Mobile Notches & Home Bars */
@@ -28,38 +61,30 @@ html, body, #root {
   z-index: 99999 !important;
 }
 
-/* Custom Visible Scrollbar for Dark Mode */
+/* Subtle Editorial Dark-Room Scrollbar */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
-  border-radius: 4px;
+  background: rgba(9, 13, 22, 0.6);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(147, 51, 234, 0.45);
-  border-radius: 9999px;
-  border: 2px solid rgba(15, 23, 42, 0.6);
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(168, 85, 247, 0.8);
+  background: rgba(139, 92, 246, 0.65);
 }
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(147, 51, 234, 0.45) rgba(15, 23, 42, 0.6);
+  scrollbar-color: rgba(100, 116, 139, 0.35) rgba(9, 13, 22, 0.6);
 }
 
-/* Utility to smoothly hide scrollbars on horizontal tab strips */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
-}
-
-/* Vertical text mode for side tab handles */
-.writing-mode-vertical {
-  writing-mode: vertical-rl;
 }

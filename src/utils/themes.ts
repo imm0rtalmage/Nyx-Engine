@@ -188,11 +188,11 @@ export const BUBBLE_STYLE_PRESETS: Record<string, BubbleStylePreset> = {
   parchment: {
     id: "parchment",
     name: "Tattered Scroll",
-    class: "bg-amber-950/20 border-amber-800/40 font-serif leading-relaxed italic rounded-lg tracking-wide shadow-amber-950/10 border-l-4",
+    class: "bg-amber-950/20 border border-amber-800/40 font-serif leading-relaxed italic rounded-lg tracking-wide shadow-amber-950/10",
   },
   terminal: {
     id: "terminal",
     name: "Command Line CRT",
-    class: "bg-black border-emerald-500/30 text-emerald-400 font-mono text-xs rounded-none border-l-2 p-3 tracking-wider glow-terminal",
+    class: "bg-black border border-emerald-500/30 text-emerald-400 font-mono text-xs rounded-md p-3 tracking-wider glow-terminal",
   },
 };

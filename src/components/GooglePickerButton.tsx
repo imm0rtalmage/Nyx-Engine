@@ -9,18 +9,21 @@ import firebaseConfig from "../lib/firebaseConfig";
 import { fetchGoogleFile, listGoogleDocs, extractDocId } from "../utils/googleWorkspace";
 import { safeLocalStorage } from "../App";
 
-// Precise Google Drive SVG Logo
-const GoogleDriveIcon = ({ size = 13, className = "" }: { size?: number; className?: string }) => (
+// Official Google Drive SVG Logo (Balanced 6-facet vector geometry)
+export const GoogleDriveIcon = ({ size = 14, className = "" }: { size?: number; className?: string }) => (
   <svg 
     style={{ width: size, height: size }} 
     className={`shrink-0 ${className}`} 
-    viewBox="0 0 24 24" 
+    viewBox="0 0 87.3 78" 
     fill="none" 
     xmlns="http://www.w3.org/2000/svg"
   >
-    <path d="M8.33 3.5h7.34l5.33 9.25H13.66L8.33 3.5z" fill="#FFCC00" />
-    <path d="M1.66 15h10.66l5.33-9.25H7L1.66 15z" fill="#1A73E8" />
-    <path d="M7 15l5.33 9.25h10.67L17.67 15H7z" fill="#0F9D58" />
+    <path d="M6.6 66.85l3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8H0c0 1.55.4 3.1 1.2 4.5l5.4 9.35z" fill="#0066DA" />
+    <path d="M43.65 25L29.9 1.2c-1.35.8-2.5 1.9-3.3 3.3L1.2 48.2c-.8 1.4-1.2 2.95-1.2 4.5h27.5L43.65 25z" fill="#00AC47" />
+    <path d="M73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5H59.8l5.85 11.5 7.9 12.3z" fill="#EA4335" />
+    <path d="M43.65 25L57.4 1.2C56.05.4 54.5 0 52.9 0H34.4c-1.6 0-3.15.45-4.5 1.2L43.65 25z" fill="#00832D" />
+    <path d="M59.8 53H27.5L13.75 76.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2L59.8 53z" fill="#2684FC" />
+    <path d="M73.4 26.5L60.7 4.5c-.8-1.4-1.95-2.5-3.3-3.3L43.65 25 59.8 53h27.45c0-1.55-.4-3.1-1.2-4.5L73.4 26.5z" fill="#FFBA00" />
   </svg>
 );
 
@@ -424,14 +427,14 @@ export const GooglePickerButton: React.FC<GooglePickerButtonProps> = ({
     }
   };
 
-  const defaultButtonStyles = "flex items-center justify-center gap-1.5 transition-all font-semibold font-mono rounded cursor-pointer border";
+  const defaultButtonStyles = "flex items-center justify-center gap-1.5 transition-all font-semibold font-mono rounded-lg cursor-pointer border";
   let sizeStyles = "";
   if (buttonSize === "sm") {
-    sizeStyles = "px-2.5 py-1 text-[10px] bg-indigo-950/40 hover:bg-indigo-900/30 text-indigo-400 hover:text-indigo-300 border-indigo-800/30";
+    sizeStyles = "px-2.5 py-1 text-[10px] bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100 border-zinc-800/80";
   } else if (buttonSize === "icon") {
-    sizeStyles = "p-2 bg-indigo-950/40 hover:bg-indigo-900/30 text-indigo-400 hover:text-indigo-300 border-indigo-800/30 rounded-xl h-9 w-9";
+    sizeStyles = "p-2 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100 border-zinc-800/80 rounded-lg h-8 w-8";
   } else {
-    sizeStyles = "px-3.5 py-1.5 text-xs bg-indigo-950/40 hover:bg-indigo-900/30 text-indigo-400 hover:text-indigo-300 border-indigo-800/30";
+    sizeStyles = "px-3 py-1.5 text-xs bg-zinc-900/80 hover:bg-zinc-800 text-zinc-200 hover:text-white border-zinc-800/80";
   }
 
   return (
@@ -447,12 +450,12 @@ export const GooglePickerButton: React.FC<GooglePickerButtonProps> = ({
         >
           {isLoading ? (
             <>
-              <Loader2 size={13} className="animate-spin text-indigo-400" />
+              <Loader2 size={14} className="animate-spin text-purple-400" />
               {buttonSize !== "icon" && <span>Loading...</span>}
             </>
           ) : (
             <>
-              <GoogleDriveIcon size={buttonSize === "icon" ? 14 : 13} />
+              <GoogleDriveIcon size={buttonSize === "icon" ? 15 : 14} />
               {buttonSize !== "icon" && (label || (mode === "image" ? "Drive / Photos" : "Google Drive"))}
             </>
           )}

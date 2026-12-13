@@ -32,20 +32,6 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleClearCacheAndRestore = () => {
-    try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        // Clear transient UI session keys that may cause JSON parse crashes,
-        // while preserving campaign content
-        const transientKeys = [
-          "nyx_mobile_lite_mode",
-          "local_sync_logs",
-          "nyx_google_token",
-          "nyx_google_token_timestamp",
-          "local_activeProjectId"
-        ];
-        transientKeys.forEach((k) => window.localStorage.removeItem(k));
-      }
-    } catch {}
     this.setState({ hasError: false, error: null });
     window.location.reload();
   };
@@ -68,7 +54,7 @@ export class ErrorBoundary extends Component<Props, State> {
             </div>
             <h2 className="text-lg font-bold text-slate-100">Display Recovery</h2>
             <p className="text-xs text-slate-400 leading-relaxed">
-              An unexpected render anomaly occurred. Your campaign data is preserved in local storage and cloud sync.
+              An unexpected render anomaly occurred. Your campaign data is preserved in live Cloud Firestore sync.
             </p>
             {this.state.error?.message && (
               <div className="w-full bg-slate-950 p-3 rounded-lg border border-slate-800 text-[11px] font-mono text-red-300 text-left overflow-x-auto max-h-32 select-text">

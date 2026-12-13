@@ -9,6 +9,55 @@ import {
   buildAuthorSystemInstruction,
   buildContextFrontierAuthorAnchor
 } from "./src/lib/authorStyles.ts";
+import { runMultiGenre25TurnSimulation } from "./src/lib/multiGenreSimulation.ts";
+import {
+  extractRetrySeconds,
+  formatErrorForLog,
+  logMessage,
+  safeLog,
+  safeWarn,
+  safeError,
+  isSupportedGeminiMimeType,
+  getGeminiClient,
+  isTransientError,
+  safeExtractResponseText,
+  markModelCooldown,
+  isModelInCooldown,
+  getUnavailableModelsStatus,
+  resolveValidGeminiModel,
+  generateContentWithRetry,
+  cleanAndParseJson,
+  UNRESTRICTED_SAFETY_SETTINGS
+} from "./src/server/aiClient.ts";
+import {
+  getImageUrlAsPart,
+  getMultimodalAsPart,
+  getResolvedSourceContent,
+  chunkSourceContent,
+  ensureSemanticIndexForSource,
+  extractRelevantSourceExcerpts,
+  extractRelevantSourceExcerptsAsync,
+  formatGranularCharacterSpecs,
+  normalizeCharacterName,
+  isPlaceholderEntityName,
+  buildDynamicLoreContext
+} from "./src/server/ragEngine.ts";
+import { runDiagnosticsAndContinuityAudit } from "./src/server/diagnosticsEngine.ts";
+import {
+  buildNarratorSystemPrompt,
+  splitNarrativeAndNyxCommentary,
+  sanitizeLazyTrailingQuestionsAndSlop,
+  synthesizeContextualNyxCommentary
+} from "./src/lib/narratorPromptEngine.ts";
+import {
+  buildUniversalCorpus,
+  buildPromptCorpusWindow,
+  evaluateTieredSourceOfTruth,
+  synthesizeGroundedCorpusAnswer,
+  verifyAndNormalizeCitations,
+  buildStagedActionProposals,
+  DriveCorpusFile
+} from "./src/lib/assistantEngine.ts";
 
 dotenv.config();
 
@@ -23,1225 +72,11 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-type LogLevel = "INFO" | "WARN" | "ERROR";
-
-function formatErrorForLog(err: any): any {
-  if (!err) return err;
-  if (err instanceof Error || (typeof err === "object" && ("message" in err || "status" in err || "statusCode" in err))) {
-    return {
-      name: err.name || "Error",
-      message: err.message || String(err),
-      status: err.status || err.statusCode,
-      retrySeconds: err.retrySeconds || extractRetrySeconds(err) || undefined,
-      isRateLimit: err.isRateLimit || (err.status === 429) || undefined,
-      code: err.code
-    };
-  }
-  return err;
-}
-
-function logMessage(level: LogLevel, message: string, context?: Record<string, unknown> | any) {
-  const timestamp = new Date().toISOString();
-  const formattedContext = formatErrorForLog(context);
-  const serializedContext = formattedContext !== undefined ? ` | Context: ${typeof formattedContext === "object" ? JSON.stringify(formattedContext) : String(formattedContext)}` : "";
-  console.log(`[${timestamp}] [${level}] ${message}${serializedContext}`);
-}
-
-function safeLog(message: string, ...args: any[]) {
-  const context = args.length > 0 ? (args.length === 1 ? args[0] : { args }) : undefined;
-  logMessage("INFO", message, context);
-}
-
-function safeWarn(message: string, ...args: any[]) {
-  const context = args.length > 0 ? (args.length === 1 ? args[0] : { args }) : undefined;
-  logMessage("WARN", message, context);
-}
-
-function safeError(message: string, ...args: any[]) {
-  const context = args.length > 0 ? (args.length === 1 ? args[0] : { args }) : undefined;
-  logMessage("ERROR", message, context);
-}
-
-// Lazy init of Gemini API client
-let aiClient: GoogleGenAI | null = null;
-function isSupportedGeminiMimeType(mimeType: string): boolean {
-  if (!mimeType) return false;
-  const mime = mimeType.toLowerCase().trim();
-  return (
-    mime.startsWith("image/") ||
-    mime.startsWith("audio/") ||
-    mime.startsWith("video/") ||
-    mime === "application/pdf"
-  );
-}
-
-function getGeminiClient() {
-  if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      safeWarn("GEMINI_API_KEY is not defined in environment. Running in sandbox/demo mode.");
-    }
-    aiClient = new GoogleGenAI({
-      apiKey: apiKey || "MOCK_API_KEY",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
-  }
-  return aiClient;
-}
-
-function isTransientError(err: any): boolean {
-  if (!err) return false;
-  if (err.status === 503 || err.status === 429 || err.statusCode === 503 || err.statusCode === 429 || err.code === 503 || err.code === 429) {
-    return true;
-  }
-  const msg = (err.message || "").toLowerCase();
-  if (
-    msg.includes("503") ||
-    msg.includes("429") ||
-    msg.includes("high demand") ||
-    msg.includes("temporary") ||
-    msg.includes("unavailable") ||
-    msg.includes("resource exhausted") ||
-    msg.includes("resource_exhausted") ||
-    msg.includes("rate limit") ||
-    msg.includes("overloaded") ||
-    msg.includes("quota exceeded") ||
-    msg.includes("timed out") ||
-    msg.includes("timeout") ||
-    msg.includes("deadline") ||
-    msg.includes("econnreset") ||
-    msg.includes("etimedout") ||
-    msg.includes("socket hang up") ||
-    msg.includes("fetch failed") ||
-    msg.includes("network error") ||
-    msg.includes("500") ||
-    msg.includes("502") ||
-    msg.includes("504") ||
-    msg.includes("bad gateway") ||
-    msg.includes("gateway timeout")
-  ) {
-    return true;
-  }
-  return false;
-}
-
-// Safely extract candidate text parts to avoid getter crashes in @google/genai SDK when responses have thoughts or functionCalls
-function safeExtractResponseText(resp: any): string {
-  if (!resp) return "";
-  try {
-    if (typeof resp.text === "string" && resp.text.trim()) return resp.text;
-  } catch (e) {
-    // resp.text getter throws in @google/genai if non-text parts exist without direct text
-  }
-  try {
-    const candidates = resp?.candidates || [];
-    for (const cand of candidates) {
-      const parts = cand?.content?.parts || [];
-      const textParts = parts.filter((p: any) => typeof p?.text === "string" && !p?.thought && !p?.isThought);
-      if (textParts.length > 0) {
-        return textParts.map((p: any) => p.text).join("\n").trim();
-      }
-    }
-  } catch (e) {
-    // ignore
-  }
-  return "";
-}
-
-// Helper to extract retry-after seconds from API error strings or objects
-function extractRetrySeconds(err: any): number {
-  if (!err) return 0;
-  if (typeof err.retrySeconds === "number" && err.retrySeconds > 0) return Math.min(err.retrySeconds, 30);
-  const rawMsg = typeof err === "string" ? err : (err.message || JSON.stringify(err) || "");
-  const secMatch = rawMsg.match(/retry (?:in|after) (?:(\d+)h)?(?:(\d+)m)?([\d\.]+)s/i)
-    || rawMsg.match(/retryDelay["']?\s*:\s*["']?(\d+)s/i)
-    || rawMsg.match(/retry (?:in|after) ([\d\.]+)s/i);
-
-  if (secMatch) {
-    const hours = parseInt(secMatch[1] || "0", 10);
-    const mins = parseInt(secMatch[2] || "0", 10);
-    const secs = parseFloat(secMatch[3] || secMatch[1] || "0");
-    const total = (hours * 3600) + (mins * 60) + Math.ceil(secs);
-    if (!isNaN(total) && total > 0) {
-      // Clamp to maximum 30 seconds for UI countdown so users are not blocked indefinitely
-      return Math.min(total, 30);
-    }
-  }
-  return 0;
-}
-
-// Track model availability and dynamic temporary cooldowns across sessions
-const modelCooldownUntil: Record<string, number> = {};
-
-function markModelCooldown(model: string, seconds = 60) {
-  modelCooldownUntil[model] = Date.now() + Math.max(seconds * 1000, 30000);
-}
-
-function isModelInCooldown(model: string): boolean {
-  const cd = modelCooldownUntil[model];
-  return typeof cd === "number" && Date.now() < cd;
-}
-
-// Helper to perform generateContent calls with multi-stage retry logic, exponential backoff, and model cascading.
-// Primary model: gemini-3.8-flash (Gemini 3.8 Flash Storyteller Engine).
-async function generateContentWithRetry(
-  ai: GoogleGenAI,
-  params: { model?: string; contents: any; config?: any },
-  retries = 2,
-  initialDelay = 1000,
-  timeoutPerAttemptMs = 45000
-) {
-  const requestedModel = params.model || "gemini-3.8-flash";
-  let lastError: any = null;
-
-  // Clean and normalize incoming config
-  const baseConfig: any = { ...params.config };
-  if (baseConfig.thinkingConfig && "thinkingBudget" in baseConfig.thinkingConfig) {
-    delete baseConfig.thinkingConfig.thinkingBudget;
-    if (Object.keys(baseConfig.thinkingConfig).length === 0) {
-      delete baseConfig.thinkingConfig;
-    }
-  }
-
-  // Determine optimal model execution order based on requested model
-  let candidatePool = [
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-3.1-flash-lite"
-  ];
-  if (requestedModel === "gemini-4-argon") {
-    candidatePool = ["gemini-4-argon", "gemini-3.8-flash", "gemini-flash-latest"];
-  } else if (requestedModel === "gemini-3.8-flash") {
-    candidatePool = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"];
-  }
-  const prioritizedModels: string[] = [];
-
-  // If the requested model is not in cooldown, place it first
-  if (!isModelInCooldown(requestedModel)) {
-    prioritizedModels.push(requestedModel);
-  }
-
-  // Add all active candidates that are not in cooldown
-  for (const m of candidatePool) {
-    if (!prioritizedModels.includes(m) && !isModelInCooldown(m)) {
-      prioritizedModels.push(m);
-    }
-  }
-
-  // Fallback candidates if needed
-  for (const m of [requestedModel, ...candidatePool]) {
-    if (!prioritizedModels.includes(m)) {
-      prioritizedModels.push(m);
-    }
-  }
-
-  // Build execution stages
-  const stages: { name: string; model: string; config: any; maxAttempts: number }[] = [];
-
-  for (let i = 0; i < prioritizedModels.length; i++) {
-    const model = prioritizedModels[i];
-    let stageConfig = { ...baseConfig };
-
-    // gemini-flash-lite-latest does NOT support thinkingConfig (Gemini 3 only) - strip it completely
-    if (model === "gemini-flash-lite-latest") {
-      delete stageConfig.thinkingConfig;
-    } else if (stageConfig.thinkingConfig) {
-      delete stageConfig.thinkingConfig.thinkingBudget;
-      // Never send MINIMAL to any model because gemini-3.8-flash, gemini-4-argon, and other current models reject it with 400
-      if (!stageConfig.thinkingConfig.thinkingLevel || stageConfig.thinkingConfig.thinkingLevel === ThinkingLevel.MINIMAL) {
-        stageConfig.thinkingConfig.thinkingLevel = ThinkingLevel.LOW;
-      }
-    }
-
-    stages.push({
-      name: i === 0 ? `primary (${model})` : `high-availability cascade (${model})`,
-      model,
-      config: stageConfig,
-      maxAttempts: 2
-    });
-  }
-
-  for (let stageIdx = 0; stageIdx < stages.length; stageIdx++) {
-    const currentStage = stages[stageIdx];
-    let delay = initialDelay;
-
-    for (let attempt = 0; attempt < currentStage.maxAttempts; attempt++) {
-      try {
-        const callPromise = ai.models.generateContent({
-          ...params,
-          model: currentStage.model,
-          config: currentStage.config
-        });
-
-        if (timeoutPerAttemptMs > 0) {
-          let timeoutHandle: any = null;
-          const timeoutPromise = new Promise((_, reject) => {
-            timeoutHandle = setTimeout(() => reject(new Error(`Model call to ${currentStage.model} timed out after ${timeoutPerAttemptMs}ms`)), timeoutPerAttemptMs);
-          });
-          try {
-            const result = (await Promise.race([callPromise, timeoutPromise])) as any;
-            if (timeoutHandle) clearTimeout(timeoutHandle);
-            if (result) result.modelUsed = currentStage.model;
-            return result;
-          } catch (raceErr) {
-            if (timeoutHandle) clearTimeout(timeoutHandle);
-            throw raceErr;
-          }
-        }
-
-        const directResult = await callPromise as any;
-        if (directResult) directResult.modelUsed = currentStage.model;
-        return directResult;
-      } catch (err: any) {
-        lastError = err;
-        const errMsg = (err.message || "").toLowerCase();
-        const isTimedOut = errMsg.includes("timed out") || errMsg.includes("deadline");
-        const isQuotaExceeded =
-          err.status === 429 ||
-          err.statusCode === 429 ||
-          err.code === 429 ||
-          errMsg.includes("quota exceeded") ||
-          errMsg.includes("resource_exhausted") ||
-          errMsg.includes("resource exhausted") ||
-          errMsg.includes("rate limit");
-        const isHighDemand =
-          err.status === 503 ||
-          err.statusCode === 503 ||
-          errMsg.includes("503") ||
-          errMsg.includes("high demand") ||
-          errMsg.includes("unavailable");
-
-        const isNotFound = err.status === 404 || err.statusCode === 404 || errMsg.includes("not found") || errMsg.includes("no longer available");
-
-        const detectedRetrySecs = extractRetrySeconds(err);
-        if (detectedRetrySecs > 0) {
-          lastError.retrySeconds = detectedRetrySecs;
-          lastError.isRateLimit = true;
-        }
-
-        // If hard quota limit is exceeded, record cooldown on this model so subsequent turns skip it directly
-        if (isQuotaExceeded) {
-          const cooldownDuration = detectedRetrySecs > 30 ? detectedRetrySecs : 3600;
-          markModelCooldown(currentStage.model, cooldownDuration);
-          if (stageIdx < stages.length - 1) {
-            console.log(`[Resilience Router] Model ${currentStage.model} reached quota limit. Routing to ${stages[stageIdx + 1].name}...`);
-            break;
-          }
-        }
-
-        // If 503 high demand, route to next stage immediately
-        if (isHighDemand && stageIdx < stages.length - 1) {
-          console.log(`[Resilience Router] Model ${currentStage.model} experiencing high demand (503). Routing to ${stages[stageIdx + 1].name}...`);
-          break;
-        }
-
-        // If not found or unsupported model, skip directly to next stage
-        if (isNotFound && stageIdx < stages.length - 1) {
-          console.log(`[Resilience Router] Model ${currentStage.model} unavailable. Routing to ${stages[stageIdx + 1].name}...`);
-          break;
-        }
-
-        // If high demand (503), remove thinkingConfig to bypass reasoning queue congestion
-        if (isHighDemand && currentStage.config?.thinkingConfig) {
-          delete currentStage.config.thinkingConfig;
-        }
-
-        // If timed out, advance to next stage with lighter load
-        if (isTimedOut && stageIdx < stages.length - 1) {
-          console.log(`[Resilience Router] Timeout on ${currentStage.model}. Routing to ${stages[stageIdx + 1].name}...`);
-          break;
-        }
-
-        const isTransient = isTransientError(err) || isHighDemand;
-        if (isTransient && attempt < currentStage.maxAttempts - 1) {
-          const jitter = Math.floor(Math.random() * 300);
-          const totalWait = Math.min(delay + jitter, 2500);
-          console.log(`[Resilience Router] Temporary condition on ${currentStage.model} (${err.status || '503/Network'}). Retrying in ${totalWait}ms (Attempt ${attempt + 1}/${currentStage.maxAttempts})...`);
-          await new Promise(resolve => setTimeout(resolve, totalWait));
-          delay = Math.min(delay * 2, 3000);
-          continue;
-        }
-
-        // If attempts on this model are exhausted, advance to next stage cleanly
-        if (stageIdx < stages.length - 1) {
-          console.log(`[Resilience Router] Stage ${currentStage.name} completed. Routing to ${stages[stageIdx + 1].name}...`);
-          break;
-        }
-      }
-    }
-  }
-
-  throw lastError || new Error("Failed to generate content after all resilient retry and cascade stages.");
-}
-
-function cleanAndParseJson(text: string, fallback: any = {}): any {
-  if (!text) return fallback;
-  let cleaned = text.trim();
-  
-  if (cleaned.includes("```")) {
-    cleaned = cleaned.replace(/```json/g, "").replace(/```/g, "").trim();
-  }
-  
-  cleaned = cleaned.trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch (err) {
-    safeWarn("Standard JSON parse failed, attempting regex extraction...", err);
-    const objMatch = cleaned.match(/\{[\s\S]*\}/);
-    if (objMatch) {
-      try {
-        return JSON.parse(objMatch[0]);
-      } catch (e) {
-        safeError("Regex JSON parse failed for object:", e);
-      }
-    }
-    const arrMatch = cleaned.match(/\[[\s\S]*\]/);
-    if (arrMatch) {
-      try {
-        return JSON.parse(arrMatch[0]);
-      } catch (e) {
-        safeError("Regex JSON parse failed for array:", e);
-      }
-    }
-    return fallback;
-  }
-}
-
-// In-memory cache for processed image parts to avoid repeated network/base64 overhead on long campaign threads
-const imagePartCache = new Map<string, { part: any; expiresAt: number }>();
-
-async function getImageUrlAsPart(url: string, label: string): Promise<any | null> {
-  if (!url) return null;
-  const cached = imagePartCache.get(url);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.part;
-  }
-  try {
-    if (url.startsWith("data:")) {
-      const match = url.match(/^data:([^;]+);base64,(.*)$/);
-      if (match) {
-        const cleanData = match[2].replace(/\s/g, "");
-        if (cleanData && !cleanData.includes("...") && !cleanData.includes("truncated") && /^[A-Za-z0-9+/=]+$/.test(cleanData)) {
-          const part = {
-            inlineData: {
-              mimeType: match[1],
-              data: cleanData
-            }
-          };
-          imagePartCache.set(url, { part, expiresAt: Date.now() + 3600000 });
-          return part;
-        }
-      }
-    } else if (url.startsWith("http")) {
-      const res = await fetch(url, { signal: AbortSignal.timeout(3500) });
-      if (res.ok) {
-        const contentType = res.headers.get("content-type") || "image/png";
-        const arrayBuffer = await res.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        const base64 = buffer.toString("base64");
-        const part = {
-          inlineData: {
-            mimeType: contentType,
-            data: base64
-          }
-        };
-        imagePartCache.set(url, { part, expiresAt: Date.now() + 3600000 });
-        return part;
-      }
-    }
-  } catch (err) {
-    console.warn(`Failed to fetch image for ${label}:`, err);
-  }
-  return null;
-}
-
-async function getMultimodalAsPart(dataOrUrl: string, mimeType?: string, label?: string): Promise<any | null> {
-  if (!dataOrUrl) return null;
-  try {
-    if (dataOrUrl.startsWith("data:")) {
-      const match = dataOrUrl.match(/^data:([^;]+);base64,(.*)$/);
-      if (match) {
-        const cleanData = match[2].replace(/\s/g, "");
-        if (cleanData && !cleanData.includes("...") && !cleanData.includes("truncated") && /^[A-Za-z0-9+/=]+$/.test(cleanData)) {
-          return {
-            inlineData: {
-              mimeType: match[1],
-              data: cleanData
-            }
-          };
-        }
-      }
-    } else if (dataOrUrl.startsWith("http://") || dataOrUrl.startsWith("https://")) {
-      const res = await fetch(dataOrUrl, { signal: AbortSignal.timeout(5000) });
-      if (res.ok) {
-        const contentType = mimeType || res.headers.get("content-type") || "image/png";
-        const arrayBuffer = await res.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        const base64 = buffer.toString("base64");
-        return {
-          inlineData: {
-            mimeType: contentType,
-            data: base64
-          }
-        };
-      }
-    } else if (dataOrUrl.length > 50) {
-      const cleanMime = mimeType || "image/png";
-      const cleanData = dataOrUrl.replace(/^data:[^;]+;base64,/, "").replace(/\s/g, "");
-      if (cleanData && !cleanData.includes("...") && !cleanData.includes("truncated") && /^[A-Za-z0-9+/=]+$/.test(cleanData)) {
-        return {
-          inlineData: {
-            mimeType: cleanMime,
-            data: cleanData
-          }
-        };
-      }
-    }
-  } catch (err) {
-    safeWarn(`Failed to resolve multimodal part for ${label || "file"}:`, err);
-  }
-  return null;
-}
-
-function getResolvedSourceContent(src: any): { textContent: string; fileData?: string; mimeType?: string } {
-  if (!src) return { textContent: "" };
-
-  const mimeType = src.fileMimeType || src.mimeType || src.extra?.fileMimeType || src.extra?.mimeType || (src.type === "photo" || src.type === "image" ? "image/png" : undefined);
-  let fileData = src.fileBase64 || src.url || src.extra?.fileBase64 || src.extra?.url;
-  
-  let textContent = src.content || "";
-  
-  if ((!textContent || textContent === "Attached binary asset." || textContent === "Attached reference document." || textContent === "[Pending Dynamic Read]" || textContent === "[Image File Attached]") && fileData) {
-    const cleanBase64 = fileData.includes(",") ? fileData.split(",")[1] : fileData;
-    const isTextMime = mimeType && (
-      mimeType.startsWith("text/") || 
-      mimeType.includes("json") || 
-      mimeType.includes("xml") || 
-      mimeType.includes("csv") || 
-      mimeType.includes("yaml") || 
-      mimeType.includes("javascript")
-    );
-    const isTextExt = src.name && /\.(txt|md|markdown|json|csv|xml|yaml|yml|html|htm|js|ts|jsx|tsx|py|log|ini|cfg|toml|rst|org|rtf)$/i.test(src.name);
-
-    if (isTextMime || isTextExt) {
-      try {
-        const decoded = Buffer.from(cleanBase64, "base64").toString("utf-8");
-        if (decoded && decoded.trim().length > 0) {
-          textContent = decoded;
-        }
-      } catch (e) {
-        // ignore
-      }
-    }
-  }
-
-  return { textContent, fileData, mimeType };
-}
-
-// ----------------------------------------------------
-// SMART SELECTIVE CONTEXT RETRIEVAL (RAG ENGINE)
-// ----------------------------------------------------
-
-const STOP_WORDS = new Set([
-  "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "aren't", "as", "at",
-  "be", "because", "been", "before", "being", "below", "between", "both", "but", "by",
-  "can", "can't", "cannot", "could", "couldn't", "did", "didn't", "do", "does", "doesn't", "doing", "don't", "down", "during",
-  "each", "few", "for", "from", "further", "had", "hadn't", "has", "hasn't", "have", "haven't", "having", "he", "he'd", "he'll", "he's", "her", "here", "here's", "hers", "herself", "him", "himself", "his", "how", "how's",
-  "i", "i'd", "i'll", "i'm", "i've", "if", "in", "into", "is", "isn't", "it", "it's", "its", "itself",
-  "let's", "me", "more", "most", "mustn't", "my", "myself",
-  "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other", "ought", "our", "ours", "ourselves", "out", "over", "own",
-  "same", "shan't", "she", "she'd", "she'll", "she's", "should", "shouldn't", "so", "some", "such",
-  "than", "that", "that's", "the", "their", "theirs", "them", "themselves", "then", "there", "there's", "these", "they", "they'd", "they'll", "they're", "they've", "this", "those", "through", "to", "too",
-  "under", "until", "up", "very", "was", "wasn't", "we", "we'd", "we'll", "we're", "we've", "were", "weren't", "what", "what's", "when", "when's", "where", "where's", "which", "while", "who", "who's", "whom", "why", "why's", "with", "won't", "would", "wouldn't",
-  "you", "you'd", "you'll", "you're", "you've", "your", "yours", "yourself", "yourselves"
-]);
-
-interface ScoredSourceChunk {
-  sourceId: string;
-  sourceName: string;
-  sourceType: string;
-  chunkText: string;
-  score: number;
-  matchedKeywords: string[];
-}
-
-function chunkSourceContent(text: string, maxChunkLength = 750): string[] {
-  if (!text || text.trim().length === 0) return [];
-  
-  // Try splitting by markdown headers first
-  const sections = text.split(/\n(?=#{1,4}\s)/);
-  const chunks: string[] = [];
-
-  for (const sec of sections) {
-    const trimmed = sec.trim();
-    if (!trimmed) continue;
-
-    if (trimmed.length <= maxChunkLength) {
-      chunks.push(trimmed);
-    } else {
-      // Split by double newlines / paragraphs
-      const paragraphs = trimmed.split(/\n\s*\n/);
-      let currentBuf = "";
-
-      for (const p of paragraphs) {
-        const pTrimmed = p.trim();
-        if (!pTrimmed) continue;
-
-        if (currentBuf.length + pTrimmed.length + 2 <= maxChunkLength) {
-          currentBuf += (currentBuf ? "\n\n" : "") + pTrimmed;
-        } else {
-          if (currentBuf) chunks.push(currentBuf);
-          if (pTrimmed.length <= maxChunkLength) {
-            currentBuf = pTrimmed;
-          } else {
-            // Further split long paragraphs by sentences
-            const sentences = pTrimmed.split(/(?<=[.?!])\s+/);
-            let sBuf = "";
-            for (const s of sentences) {
-              if (sBuf.length + s.length + 1 <= maxChunkLength) {
-                sBuf += (sBuf ? " " : "") + s;
-              } else {
-                if (sBuf) chunks.push(sBuf);
-                sBuf = s;
-              }
-            }
-            if (sBuf) chunks.push(sBuf);
-            currentBuf = "";
-          }
-        }
-      }
-      if (currentBuf) chunks.push(currentBuf);
-    }
-  }
-
-  return chunks.filter(c => c.trim().length > 20);
-}
-
-function extractRelevantSourceExcerpts(
-  sources: any[],
-  queryText: string,
-  recentMessages: any[] = [],
-  contextEntities: any[] = [],
-  maxExcerptsTotal: number = 6
-): { promptText: string; matchedExcerpts: ScoredSourceChunk[]; totalScanned: number } {
-  if (!sources || sources.length === 0) {
-    return { promptText: "", matchedExcerpts: [], totalScanned: 0 };
-  }
-
-  // 1. Gather search terms from latest query text + recent messages
-  let combinedQuery = queryText || "";
-  if (recentMessages && recentMessages.length > 0) {
-    const recentLast2 = recentMessages.slice(-2);
-    combinedQuery += " " + recentLast2.map((m: any) => m.content || "").join(" ");
-  }
-
-  // Normalize query tokens (preserving hyphenated terms and sub-terms)
-  const rawCleanQuery = combinedQuery.toLowerCase();
-  const queryWords = rawCleanQuery
-    .replace(/[^\w\s-]/g, " ")
-    .split(/\s+/)
-    .filter(t => t.length > 2 && !STOP_WORDS.has(t));
-
-  const allQueryTokens: string[] = [];
-  for (const w of queryWords) {
-    allQueryTokens.push(w);
-    if (w.includes("-")) {
-      const subParts = w.split("-").filter(p => p.length > 1 && !STOP_WORDS.has(p));
-      allQueryTokens.push(...subParts);
-    }
-  }
-
-  const uniqueQueryTokens = Array.from(new Set(allQueryTokens));
-
-  // Extract clean multi-word phrases from latest query (e.g. 2-word, 3-word n-grams)
-  const cleanQueryText = (queryText || "").trim().toLowerCase();
-  const queryPhrases: string[] = [];
-  if (cleanQueryText.length > 3 && !STOP_WORDS.has(cleanQueryText)) {
-    queryPhrases.push(cleanQueryText.replace(/[^\w\s-]/g, " ").trim());
-  }
-
-  // Entity names get high priority (+16 in profile docs, +8 in general docs)
-  const entityTerms = contextEntities
-    .flatMap((e: any) => [e.name, e.factionName, e.role])
-    .filter(Boolean)
-    .map(name => (name as string).toLowerCase().trim())
-    .filter(name => name.length > 2);
-
-  const scoredChunks: (ScoredSourceChunk & { isProfileDoc: boolean })[] = [];
-  let totalChunksScanned = 0;
-
-  const queryLower = cleanQueryText;
-  const queryAsksRules = queryLower.includes("rule") || queryLower.includes("mechanic") || queryLower.includes("stat") || queryLower.includes("dc ") || queryLower.includes("combat") || queryLower.includes("check");
-  const queryAsksChar = queryLower.includes("who is") || queryLower.includes("character") || queryLower.includes("npc") || queryLower.includes("companion") || queryLower.includes("pc ") || queryLower.includes("profile") || queryLower.includes("backstory") || queryLower.includes("trait") || queryLower.includes("ability") || queryLower.includes("gear") || queryLower.includes("weapon") || queryLower.includes("attribute") || queryLower.includes("relationship") || queryLower.includes("lore on") || queryLower.includes("tell me about") || queryLower.includes("look up") || queryLower.includes("lookup") || queryLower.includes("who was");
-  const queryAsksWorld = queryLower.includes("where is") || queryLower.includes("city") || queryLower.includes("location") || queryLower.includes("faction") || queryLower.includes("history") || queryLower.includes("magic") || queryLower.includes("planet") || queryLower.includes("region") || queryLower.includes("temple") || queryLower.includes("base") || queryLower.includes("station");
-  const queryAsksModule = queryLower.includes("quest") || queryLower.includes("dungeon") || queryLower.includes("trap") || queryLower.includes("encounter") || queryLower.includes("module") || queryLower.includes("clue");
-  const queryAsksRecap = (
-    queryLower.includes("what happened") ||
-    queryLower.includes("recap") ||
-    queryLower.includes("last session") ||
-    queryLower.includes("timeline") ||
-    queryLower.includes("previously") ||
-    queryLower.includes("dialogue") ||
-    /(?:read|check|review|look\s+(?:through|at)|load|get|use|scan|revisit)\s+.*(?:past|previous|prior|earlier|old)?\s*(?:narrative|log|transcript|session|chronicle|history|record|context)/i.test(queryLower) ||
-    /(?:past|previous|prior|earlier|old)\s+(?:narrative|log|transcript|session|chronicle|history|event|record)/i.test(queryLower) ||
-    /(?:character|interpersonal)\s+(?:relationship|bond|dynamic|connection)/i.test(queryLower) ||
-    /lore\s+database/i.test(queryLower)
-  );
-
-  for (const src of sources) {
-    const { textContent } = getResolvedSourceContent(src);
-    if (!textContent || textContent.length < 10) continue;
-
-    const srcType = src.type || "doc";
-    const srcName = src.name || src.title || "Lore Ground";
-    const srcCategories: string[] = Array.isArray(src.categories) && src.categories.length > 0
-      ? src.categories
-      : [src.category || "general"];
-    
-    const srcNameLower = srcName.toLowerCase();
-    const categoriesLower = srcCategories.map(c => c.toLowerCase());
-
-    // Detect if this is a Profile / Dossier / Roster / Reference document vs a Narrative / Transcript document
-    const isProfileDoc = (
-      categoriesLower.some(c => ["character", "profile", "dossier", "roster", "bio", "sheet", "stat", "npc", "companion", "pc", "vehicle", "faction", "bestiary", "equipment", "reference", "cast"].some(k => c.includes(k))) ||
-      /\b(profile|dossier|character|sheet|stat|roster|bio|npc|companion|pc|cast|faction|vehicle|equipment|bestiary|databank|reference)\b/i.test(srcNameLower) ||
-      /(?:^|\n)\s*(?:Name|Role|Attributes|Class|Bio|Backstory|Traits|Faction|Custom Fields)\s*[:\-–]/i.test(textContent.slice(0, 800))
-    );
-
-    const isNarrativeDoc = (
-      categoriesLower.some(c => ["narrative", "story", "chat", "transcript", "session", "log", "chapter", "episode", "scene"].some(k => c.includes(k))) ||
-      /\b(session|transcript|log|chat|chapter|episode|adventure|story|recap|narrative)\b/i.test(srcNameLower)
-    );
-
-    // Check if source title is explicitly mentioned in query
-    const sourceTitleMentioned = queryLower.includes(srcNameLower) || (srcNameLower.length > 4 && queryWords.some(w => srcNameLower.includes(w)));
-
-    let categoryRelevanceBoost = 0;
-    if (srcCategories.includes("rules") && queryAsksRules) categoryRelevanceBoost += 8;
-    if (isProfileDoc && (queryAsksChar || entityTerms.length > 0)) categoryRelevanceBoost += 8;
-    if (srcCategories.includes("world_lore") && queryAsksWorld) categoryRelevanceBoost += 8;
-    if (srcCategories.includes("module") && queryAsksModule) categoryRelevanceBoost += 6;
-    if (isNarrativeDoc && queryAsksRecap) categoryRelevanceBoost += 15;
-
-    // Split source into semantic chunks
-    const chunks = chunkSourceContent(textContent);
-    totalChunksScanned += chunks.length;
-
-    for (const chunk of chunks) {
-      const chunkLower = chunk.toLowerCase();
-      let matchScore = 0;
-      const matchedKeywords: string[] = [];
-
-      // If user explicitly asks to read past narratives / logs / recaps, baseline-score all narrative doc chunks
-      if (isNarrativeDoc && queryAsksRecap) {
-        matchScore += 40;
-        matchedKeywords.push(`Authoritative Narrative Log: "${srcName}"`);
-      }
-
-      // If user asks about character profiles/relationships, baseline-score profile doc chunks
-      if (isProfileDoc && (queryAsksChar || queryAsksRecap)) {
-        matchScore += 30;
-        matchedKeywords.push(`Character Dossier / Spec: "${srcName}"`);
-      }
-
-      // 1. Exact phrase matching (highest precision)
-      for (const phrase of queryPhrases) {
-        if (phrase.length > 4 && chunkLower.includes(phrase)) {
-          matchScore += 35;
-          matchedKeywords.push(`Exact Query Match: "${phrase}"`);
-        }
-      }
-
-      // 2. Explicit source reference boost (+20 weight)
-      if (sourceTitleMentioned) {
-        matchScore += 20;
-        matchedKeywords.push(`Source Match: "${srcName}"`);
-      }
-
-      // 3. Entity terms (High priority boost)
-      for (const ent of entityTerms) {
-        if (chunkLower.includes(ent)) {
-          const boost = isProfileDoc ? 16 : 8;
-          matchScore += boost;
-          if (!matchedKeywords.includes(ent)) matchedKeywords.push(ent);
-        }
-      }
-
-      // 4. Query token matching
-      for (const token of uniqueQueryTokens) {
-        if (chunkLower.includes(token)) {
-          // Weight longer, rarer tokens higher
-          const tokenBoost = token.length >= 6 ? 8 : (token.length >= 4 ? 5 : 3);
-          matchScore += tokenBoost;
-          if (!matchedKeywords.includes(token)) matchedKeywords.push(token);
-        }
-      }
-
-      // Record chunk if it has matches or categorical alignment
-      if (matchScore > 0) {
-        let totalScore = matchScore + categoryRelevanceBoost;
-        if (isProfileDoc && (queryAsksChar || entityTerms.length > 0)) {
-          totalScore += 4;
-        }
-
-        scoredChunks.push({
-          sourceId: src.id,
-          sourceName: srcName,
-          sourceType: srcType,
-          chunkText: chunk,
-          score: totalScore,
-          matchedKeywords,
-          isProfileDoc
-        });
-      }
-    }
-  }
-
-  // Sort chunks strictly by relevance score descending
-  scoredChunks.sort((a, b) => b.score - a.score);
-
-  // Take top N distinct chunks (ensure diverse sources when possible, max 3 from same source)
-  const maxLimit = queryAsksRecap ? Math.max(maxExcerptsTotal, 10) : maxExcerptsTotal;
-  const topChunks: ScoredSourceChunk[] = [];
-  const sourceChunkCounts: Record<string, number> = {};
-
-  for (const chunk of scoredChunks) {
-    const count = sourceChunkCounts[chunk.sourceId] || 0;
-    if (count < 3 && topChunks.length < maxLimit) {
-      topChunks.push(chunk);
-      sourceChunkCounts[chunk.sourceId] = count + 1;
-    }
-  }
-
-  // Build the grounded lore prompt
-  let promptText = "";
-  if (topChunks.length > 0) {
-    promptText = `\n\n=== DYNAMIC RELEVANT LORE & NARRATIVE LOG RETRIEVAL (Smart Grounding Excerpts) ===\n`;
-    promptText += `Authoritative source excerpts retrieved matching scene query topics & narrative history:\n\n`;
-    
-    topChunks.forEach((c, idx) => {
-      promptText += `[EXCERPT ${idx + 1}/${topChunks.length} | Source: "${c.sourceName}" (${c.sourceType.toUpperCase()}) | Matched: ${c.matchedKeywords.slice(0, 5).join(", ")}]\n`;
-      promptText += `${c.chunkText}\n\n`;
-    });
-    promptText += `=== END DYNAMIC RELEVANT LORE RETRIEVAL ===\n`;
-  } else {
-    // If no direct keyword hits, provide a comprehensive manifest overview of sources with generous summaries
-    const summaries = sources.map(s => {
-      const { textContent } = getResolvedSourceContent(s);
-      const shortDesc = s.summary || (textContent ? textContent.slice(0, 350).replace(/\n+/g, " ") + "..." : "Attached campaign document.");
-      const catLabel = Array.isArray(s.categories) && s.categories.length > 0 ? s.categories.join(", ") : (s.category || "General");
-      return `- Source: "${s.name}" (Category: ${catLabel}, Type: ${s.type || "lore"}): ${shortDesc}`;
-    }).slice(0, 8);
-
-    if (summaries.length > 0) {
-      promptText = `\n\n=== ATTACHED CAMPAIGN SOURCES (Authoritative Grounding Manifest) ===\n`;
-      promptText += summaries.join("\n") + "\n";
-      promptText += `(Note: Specific narrative excerpts and lore sections are retrieved above when relevant.)\n`;
-      promptText += `=== END SOURCES OVERVIEW ===\n`;
-    }
-  }
-
-  return { promptText, matchedExcerpts: topChunks, totalScanned: totalChunksScanned };
-}
-
-// ----------------------------------------------------
-// 2.0 DYNAMIC LOREBOOK & SLIDING CONTEXT ENGINE
-// ----------------------------------------------------
-
-interface GranularContextEntity {
-  entity: any;
-  weight: number; // 0.0 to 1.0 continuous weight
-  weightPercent: number; // e.g. 100, 80, 60, 40, 25, 12
-  turnDistance: number; // 0 = current turn, 1 = 1 turn ago, etc.
-  mentionCount: number;
-}
-
-interface DynamicLoreResult {
-  pcs: any[];
-  activeEntities: any[];
-  inContextEntities: string[];
-  promptText: string;
-  pcLabel: string;
-  activeEntityCount: number;
-}
-
-// Helper to format granular character accuracy specs and authoritative canon delta
-function formatGranularCharacterSpecs(c: any): string {
-  if (!c) return "";
-  const parts: string[] = [];
-
-  // 1. Authoritative Canon Delta & Timeline State
-  if (c.timelineStage || c.canonDelta || c.canonSource) {
-    let deltaStr = `  * [AUTHORITATIVE TIMELINE & CANON DELTA] Stage: ${c.timelineStage || "Custom Campaign Continuity"}`;
-    if (c.canonSource) deltaStr += ` | Base Source: "${c.canonSource}"`;
-    if (c.canonDelta) {
-      deltaStr += `\n    STRICT CAMPAIGN DELTA: ${c.canonDelta} (NARRATOR DIRECTIVE: Strictly honor this campaign delta and timeline position; do NOT assume future canon events, post-story knowledge, or altered character states!).`;
-    }
-    parts.push(deltaStr);
-  }
-
-  // 2. Physical Appearance & Silhouette
-  const visualParts: string[] = [];
-  if (c.appearanceBuild) visualParts.push(`Build/Silhouette: ${c.appearanceBuild}`);
-  if (c.distinguishingMarks) visualParts.push(`Distinguishing Marks/Eyes/Hair/Scars: ${c.distinguishingMarks}`);
-  if (c.attireWardrobe) visualParts.push(`Attire & Wardrobe: ${c.attireWardrobe}`);
-  if (c.appearance && !c.appearanceBuild && !c.distinguishingMarks) visualParts.push(`Appearance: ${c.appearance}`);
-  if (visualParts.length > 0) {
-    parts.push(`  * Visual Optics & Appearance:\n` + visualParts.map(v => `    - ${v}`).join("\n"));
-  }
-
-  // 3. Voice & Mannerisms
-  const mannerParts: string[] = [];
-  if (c.voiceCadence) mannerParts.push(`Voice & Cadence: ${c.voiceCadence}`);
-  if (c.mannerisms) mannerParts.push(`Body Language & Tells: ${c.mannerisms}`);
-  if (c.personality && !c.voiceCadence && !c.mannerisms) mannerParts.push(`Personality & Demeanor: ${c.personality}`);
-  if (mannerParts.length > 0) {
-    parts.push(`  * Voice & Presence:\n` + mannerParts.map(m => `    - ${m}`).join("\n"));
-  }
-
-  // 4. Psychology, Motivations & Moral Boundaries
-  const psychParts: string[] = [];
-  if (c.temperament) psychParts.push(`Temperament & Moral Lines: ${c.temperament}`);
-  if (c.motivationsSecrets) psychParts.push(`Core Drives & Secrets: ${c.motivationsSecrets}`);
-  if (psychParts.length > 0) {
-    parts.push(`  * Psychology & Motivations:\n` + psychParts.map(p => `    - ${p}`).join("\n"));
-  }
-
-  // 5. Tactical Style
-  if (c.tacticalStyle) {
-    parts.push(`  * Combat & Tactical Style: ${c.tacticalStyle}`);
-  }
-
-  return parts.length > 0 ? "\n" + parts.join("\n") : "";
-}
-
-function normalizeCharacterName(name: string): string {
-  if (!name || typeof name !== "string") return "";
-  return name
-    .toLowerCase()
-    .trim()
-    .replace(/\bashely\b/gi, "ashley")
-    .replace(/\s*[\(\[]?(?:companion|pc|npc|protagonist|expanded npc)[\)\]]?\s*$/i, "")
-    .replace(/^[\(\[]?(?:companion|pc|npc|protagonist)\s*[:\-–]?\s*/i, "")
-    .replace(/[^\w\s]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-// 5. Nyx Engine v2.0 - Comprehensive Lorebook, Character Relationship Matrix & Sliding Context Engine
-function buildDynamicLoreContext(
-  entities: any[] = [],
-  messages: any[] = [],
-  userNickname: string = "Sir",
-  activeCharacterId?: string
-): DynamicLoreResult {
-  if (!entities || !Array.isArray(entities) || entities.length === 0) {
-    const pcLabel = userNickname && userNickname !== "Adventurer" && userNickname !== "Sir"
-      ? `${userNickname} (the Player Character / Protagonist)`
-      : `the Player Character (PC / 'you')`;
-    return {
-      pcs: [],
-      activeEntities: [],
-      inContextEntities: [],
-      promptText: "",
-      pcLabel,
-      activeEntityCount: 0
-    };
-  }
-
-  // Detect if user is asking to read past narratives, check logs, or inspect character relationships
-  const latestUserMsg = (messages[messages.length - 1]?.content || "").toLowerCase();
-  const isDeepAuditRequested = (
-    /(?:read|check|review|look\s+(?:through|at)|load|get|use|scan|revisit)\s+.*(?:past|previous|prior|earlier|old)?\s*(?:narrative|log|transcript|session|chronicle|history|record|context)/i.test(latestUserMsg) ||
-    /(?:past|previous|prior|earlier|old)\s+(?:narrative|log|transcript|session|chronicle|history|event|record)/i.test(latestUserMsg) ||
-    /(?:character|interpersonal)\s+(?:relationship|bond|dynamic|connection)/i.test(latestUserMsg) ||
-    /lore\s+database/i.test(latestUserMsg)
-  );
-
-  // Scan up to 25 turns of recent history to detect mentions, callbacks, and active context
-  const historyWindow = messages.slice(-25);
-  const turnTexts = historyWindow.slice().reverse().map((m: any) => (m.content || m.text || "").toLowerCase());
-
-  const pcs: any[] = [];
-  const companions: any[] = [];
-  const chronicles: any[] = [];
-  const weightedEntities: GranularContextEntity[] = [];
-  const backgroundEntities: any[] = [];
-
-  for (const ent of entities) {
-    const type = (ent.type || (ent.isPlayerCharacter ? "pc" : "npc")).toLowerCase();
-    const nameLower = (ent.name || "").toLowerCase().trim();
-    const factionLower = (ent.factionName || "").toLowerCase().trim();
-
-    // Protagonist persona is always anchored at 100% priority
-    const isExplicitPc = type === "pc" || ent.isPlayerCharacter;
-    const isIdPc = Boolean(activeCharacterId && ent.id === activeCharacterId);
-    const isNickPc = Boolean(
-      userNickname &&
-      userNickname !== "Adventurer" &&
-      userNickname !== "Sir" &&
-      userNickname.trim().length >= 2 &&
-      nameLower === userNickname.toLowerCase().trim()
-    );
-
-    if (isExplicitPc || isIdPc || isNickPc) {
-      pcs.push(ent);
-      continue;
-    }
-
-    // Party companions travel with the PC and stay anchored in active foreground
-    if (type === "companion" || ent.isInScene) {
-      companions.push(ent);
-      continue;
-    }
-
-    // Story chronicles and past session logs
-    if (type === "chronicle") {
-      chronicles.push(ent);
-    }
-
-    const customKeys = Array.isArray(ent.activationKeys)
-      ? ent.activationKeys
-      : (Array.isArray(ent.keywords) ? ent.keywords : []);
-
-    let minDistance = -1;
-    let mentionCount = 0;
-
-    // Scan backward turn-by-turn to calculate exact recency distance and frequency
-    for (let d = 0; d < turnTexts.length; d++) {
-      const text = turnTexts[d];
-      if (!text) continue;
-
-      const isNameMatch = nameLower.length > 2 && (
-        text.includes(nameLower) ||
-        (nameLower.split(/\s+/).some((part: string) => part.length >= 4 && text.includes(part)))
-      );
-      const isFactionMatch = factionLower.length > 3 && text.includes(factionLower);
-      const isKeyMatch = customKeys.some((k: string) => k && k.trim().length > 2 && text.includes(k.trim().toLowerCase()));
-
-      if (isNameMatch || isFactionMatch || isKeyMatch) {
-        if (minDistance === -1) {
-          minDistance = d;
-        }
-        mentionCount++;
-      }
-    }
-
-    // If deep audit requested, or entity is in scene / companion, guarantee active focus
-    if (minDistance === -1 && (isDeepAuditRequested || ent.isInScene || type === "companion")) {
-      minDistance = 0;
-      mentionCount = 1;
-    }
-
-    if (minDistance !== -1) {
-      const LAMBDA = 0.18; // Smoother decay over 25 turns
-      const ALPHA = 0.08;
-      const decayBase = Math.exp(-LAMBDA * minDistance);
-      const frequencyBonus = ALPHA * Math.log(1 + mentionCount);
-      const finalWeight = Math.min(1.0, Math.max(0.15, decayBase + frequencyBonus));
-      const weightPercent = Math.round(finalWeight * 100);
-
-      weightedEntities.push({
-        entity: ent,
-        weight: finalWeight,
-        weightPercent,
-        turnDistance: minDistance,
-        mentionCount
-      });
-    } else {
-      backgroundEntities.push(ent);
-    }
-  }
-
-  // Sort weighted entities from highest weight to lowest
-  weightedEntities.sort((a, b) => b.weight - a.weight);
-
-  const pcNames = pcs.map((c: any) => c.name).filter(Boolean);
-  if (pcNames.length === 0 && userNickname && userNickname !== "Adventurer" && userNickname !== "Sir") {
-    pcNames.push(userNickname);
-  }
-  const pcLabel = pcNames.length > 0 
-    ? `${pcNames.join(" / ")} (the Player Character / Protagonist)` 
-    : `the Player Character (PC, also referred to as '${userNickname}' or 'you')`;
-
-  const sections: string[] = [];
-
-  // TIER 1: PERMANENT PROTAGONIST PERSONA (Anchor)
-  if (pcs.length > 0) {
-    const pcsBlock = `[PRIMARY PROTAGONIST PERSONA (Anchor)]\n` +
-      pcs.map((c: any) => {
-        let str = `- Name: ${c.name}\n  Role: ${c.role || "Protagonist"}\n  Bio: ${c.description || "Protagonist"}\n  Affiliation: ${c.factionName || "Independent"}\n  Relationships: ${c.relationships || "Direct protagonist bonds"}`;
-        if (c.signatureItems) str += `\n  Signature Gear: ${c.signatureItems}`;
-        if (c.backstory) str += `\n  Backstory: ${c.backstory}`;
-        str += formatGranularCharacterSpecs(c);
-        if (c.customFields && Object.keys(c.customFields).length > 0) {
-          const fieldsStr = Object.entries(c.customFields).map(([k, v]) => `    * ${k}: ${v}`).join("\n");
-          str += `\n  Traits & Specs:\n${fieldsStr}`;
-        }
-        return str;
-      }).join("\n\n");
-    sections.push(pcsBlock);
-  }
-
-  // TIER 1.5: ACTIVE COMPANIONS & TRAVELING PARTY
-  if (companions.length > 0) {
-    const compBlock = `[ACTIVE COMPANIONS & TRAVELING PARTY (Core Cast)]\n` +
-      companions.map((c: any) => {
-        let str = `- Companion: ${c.name} (${c.role || "Companion"})\n  Bio: ${c.description || "Active traveling companion"}\n  Affiliation: ${c.factionName || "Party"}\n  Bonds/Dynamic: ${c.relationships || "Loyal ally"}`;
-        if (c.personality && !c.voiceCadence) str += `\n  Personality/Voice: ${c.personality}`;
-        if (c.signatureItems) str += `\n  Signature Gear: ${c.signatureItems}`;
-        if (c.backstory) str += `\n  Backstory: ${c.backstory}`;
-        str += formatGranularCharacterSpecs(c);
-        if (c.customFields && Object.keys(c.customFields).length > 0) {
-          const fieldsStr = Object.entries(c.customFields).map(([k, v]) => `    * ${k}: ${v}`).join("\n");
-          str += `\n  Specs:\n${fieldsStr}`;
-        }
-        return str;
-      }).join("\n\n");
-    sections.push(compBlock);
-  }
-
-  // TIER 2: AUTHORITATIVE CHARACTER RELATIONSHIPS & EMOTIONAL WEB
-  // Gathers explicit bonds, romance tracks, and interpersonal dynamics across ALL entities
-  const relationshipEntries: string[] = [];
-  for (const ent of entities) {
-    const entName = ent.name;
-    if (!entName) continue;
-
-    // Direct relationships field
-    if (ent.relationships && ent.relationships.trim().length > 3) {
-      relationshipEntries.push(`* ${entName} (${ent.role || ent.type || "Character"}): ${ent.relationships.trim()}`);
-    }
-
-    // Structured romance and relationship tracks
-    if (Array.isArray(ent.romanceTracks) && ent.romanceTracks.length > 0) {
-      for (const track of ent.romanceTracks) {
-        if (!track || !track.npcName) continue;
-        const status = track.relationshipStatus || "Bond established";
-        const milestones = track.milestones ? ` | Milestones: ${track.milestones}` : "";
-        const openness = track.openness ? ` | Dynamic: ${track.openness}` : "";
-        relationshipEntries.push(`* [RELATIONSHIP TRACK] ${entName} <-> ${track.npcName}: Status: "${status}"${milestones}${openness}`);
-      }
-    }
-  }
-
-  if (relationshipEntries.length > 0) {
-    sections.push(
-      `[CAMPAIGN CHARACTER RELATIONSHIPS & EMOTIONAL DYNAMICS MATRIX]\n` +
-      `(Authoritative interpersonal canon — reflect these bonds, trust levels, friction, and romantic tracks in narration and dialogue):\n` +
-      relationshipEntries.join("\n")
-    );
-  }
-
-  // TIER 3: CAMPAIGN CHRONICLES & PREVIOUS SESSION RECAPS (Authoritative Narrative History)
-  if (chronicles.length > 0) {
-    const chronBlock = `[CAMPAIGN CHRONICLES & PREVIOUS SESSION LOGS (Authoritative Lore Archive)]\n` +
-      chronicles.map((ch: any) => {
-        const title = ch.name || "Session Chronicle";
-        const summary = ch.description || ch.backstory || "Recorded campaign history.";
-        return `- [CHRONICLE: ${title}]: ${summary.slice(0, 800)}`;
-      }).join("\n\n");
-    sections.push(chronBlock);
-  }
-
-  // TIER 4: ACTIVE & RECENT SCENE ENTITIES (Granular Recency Weighted)
-  if (weightedEntities.length > 0) {
-    const activeBlocks = weightedEntities.map(({ entity: c, weight, weightPercent, turnDistance }) => {
-      const typeTag = (c.type || "npc").toUpperCase();
-
-      if (weight >= 0.60) {
-        // High Focus: Full Specs, Appearance, Personality, Gear, Bonds, Granular Specs
-        let str = `[${typeTag}: ${c.name} (${c.role || "Active Entity"}) - Context Weight: ${weightPercent}%]\nDetails: ${c.description || "Active scene element"}`;
-        if (c.personality && !c.voiceCadence) str += `\nPersonality/Tone: ${c.personality}`;
-        if (c.appearance && !c.appearanceBuild) str += `\nAppearance: ${c.appearance}`;
-        if (c.factionName) str += ` | Faction: ${c.factionName}`;
-        if (c.relationships) str += ` | Connection: ${c.relationships}`;
-        if (c.signatureItems) str += ` | Signature: ${c.signatureItems}`;
-        str += formatGranularCharacterSpecs(c);
-        if (c.customFields && Object.keys(c.customFields).length > 0) {
-          const fieldsStr = Object.entries(c.customFields).map(([k, v]) => `${k}: ${v}`).join("; ");
-          str += ` | Specs: ${fieldsStr}`;
-        }
-        return str;
-      } else {
-        // Moderate Focus: Concise Tactical Anchor
-        const shortDesc = (c.description || "").slice(0, 200).replace(/\n+/g, " ");
-        let str = `- [${typeTag}] ${c.name} (${c.role || "Entity"} | ${weightPercent}% weight): ${shortDesc}`;
-        if (c.timelineStage) str += ` [Timeline: ${c.timelineStage}]`;
-        if (c.canonDelta) str += ` [Delta: ${c.canonDelta.slice(0, 100)}...]`;
-        if (c.factionName) str += ` [Faction: ${c.factionName}]`;
-        if (c.relationships) str += ` [Bonds: ${c.relationships}]`;
-        return str;
-      }
-    });
-
-    sections.push(`[NYX GRANULAR SLIDING SCENE LORE (Active Scene Context)]\n` + activeBlocks.join("\n---\n"));
-  }
-
-  // TIER 5: COMPLETE LORE DATABASE REGISTRY & WORLD INDEX (Zero Dropped Entities)
-  if (backgroundEntities.length > 0) {
-    const worldBlock = `[CAMPAIGN LORE DATABASE REGISTRY (Complete World & Cast Index)]\n` +
-      backgroundEntities.map((e: any) => {
-        const typeTag = (e.type || "lore").toUpperCase();
-        const roleStr = e.role ? ` (${e.role})` : "";
-        const desc = (e.description || e.backstory || "").slice(0, 160).replace(/\n+/g, " ");
-        const relStr = e.relationships ? ` [Bonds: ${e.relationships}]` : "";
-        const facStr = e.factionName ? ` [Faction: ${e.factionName}]` : "";
-        const deltaStr = e.timelineStage ? ` [Timeline: ${e.timelineStage}]` : "";
-        return `- [${typeTag}] ${e.name}${roleStr}: ${desc}...${relStr}${facStr}${deltaStr}`;
-      }).join("\n");
-    sections.push(worldBlock);
-  }
-
-  const promptText = sections.length > 0
-    ? `\n\n=== DYNAMIC LOREBOOK CONTEXT (Nyx Engine v2.0 Canon Grounding) ===\n${sections.join("\n\n")}\n=== END DYNAMIC LOREBOOK ===`
-    : "";
-
-  // Compile exact list of in-context entity names with deduplicated normalized identity
-  const inContextEntities: string[] = [];
-  const seenNorms = new Set<string>();
-
-  for (const c of pcs) {
-    if (!c || !c.name) continue;
-    const norm = normalizeCharacterName(c.name);
-    if (!seenNorms.has(norm)) {
-      seenNorms.add(norm);
-      inContextEntities.push(`${c.name} (PC)`);
-    }
-  }
-
-  for (const c of companions) {
-    if (!c || !c.name) continue;
-    const norm = normalizeCharacterName(c.name);
-    if (!seenNorms.has(norm)) {
-      seenNorms.add(norm);
-      const label = c.name.toLowerCase().includes("companion") ? c.name : `${c.name} (Companion)`;
-      inContextEntities.push(label);
-    }
-  }
-
-  for (const w of weightedEntities) {
-    if (!w || !w.entity || !w.entity.name) continue;
-    const norm = normalizeCharacterName(w.entity.name);
-    if (!seenNorms.has(norm)) {
-      seenNorms.add(norm);
-      inContextEntities.push(`${w.entity.name} (${w.weightPercent}%)`);
-    }
-  }
-
-  return {
-    pcs,
-    activeEntities: [...pcs, ...companions, ...weightedEntities.map(w => w.entity)],
-    inContextEntities,
-    promptText,
-    pcLabel,
-    activeEntityCount: inContextEntities.length
-  };
-}
+app.get("/api/models/status", (_req, res) => {
+  res.json({
+    unavailableModels: getUnavailableModelsStatus()
+  });
+});
 
 // ----------------------------------------------------
 // API ROUTES
@@ -1428,70 +263,55 @@ function generateOfflineStorytellerResponse(params: {
     latestUserText = "",
     userNickname = "Adventurer",
     setting = "",
-    plotOverview = "",
     emotionalTone = "Dramatic & Atmospheric",
     pacing = "Balanced",
     authorStyle = "Master-Level Literary Fiction",
     inSceneCharacters = [],
-    isOOC = false,
-    messages = []
+    isOOC = false
   } = params;
 
   const cleanInput = latestUserText.trim().replace(/^[\[\(]|[\)\]]$/g, "").trim();
-  const settingName = setting.trim() || "the active realm";
   const userFirst = userNickname.split(" ")[0] || "Adventurer";
 
-  // Companions present in scene
-  const companions = (inSceneCharacters || []).filter((c: any) => !c.isPlayerCharacter);
-  const companionName = companions.length > 0 ? companions[0].name : "Nyx";
+  // Companions present in scene (strictly excluding placeholder codex entries)
+  const companions = (inSceneCharacters || []).filter(
+    (c: any) =>
+      c &&
+      c.name &&
+      !isPlaceholderEntityName(c.name) &&
+      !c.isPlayerCharacter &&
+      c.type !== "pc"
+  );
+  const primaryCompanion = companions.length > 0 ? companions[0] : null;
+  const companionName = primaryCompanion ? primaryCompanion.name : "";
 
   // Check if player message was Out-Of-Character
   if (isOOC || cleanInput.startsWith("//") || latestUserText.startsWith("[") || latestUserText.startsWith("(")) {
     const previewTopic = cleanInput.length > 60 ? cleanInput.substring(0, 57) + "..." : cleanInput;
     return {
-      text: `[Nyx here! I caught your out-of-character note regarding "${previewTopic}". In the context of ${settingName}, that's an exciting direction to explore. I've noted that focus and synced our scene tempo (${pacing.toLowerCase()}, ${emotionalTone.toLowerCase()}). Whenever you're ready to jump back in, declare your in-character action or words and let's keep our campaign rolling!]`,
-      chainOfThought: `[CoT: OOC Directive Alignment]\n- Processing player out-of-character note: "${previewTopic}"\n- Re-aligning scene cadence: ${pacing}\n- Atmosphere: ${emotionalTone}\n- Narrative Engine: High-Availability Storyteller Active.`
+      text: `[Nyx here! I caught your out-of-character note regarding "${previewTopic}". I've synced our scene cadence (${pacing.toLowerCase()}, ${emotionalTone.toLowerCase()}). Whenever you're ready to jump back in, declare your in-character action or words and let's keep our chronicle rolling!]`,
+      chainOfThought: `[CoT: OOC Directive Alignment]\n- Processing player out-of-character note: "${previewTopic}"\n- Re-aligning scene cadence: ${pacing}\n- Atmosphere: ${emotionalTone}`
     };
   }
 
-  // Analyze player intent: Question, Spoken Dialogue, Action, or Scene Starter
-  const isQuestion = cleanInput.includes("?") || /^(what|where|who|why|how|can i|is there|do i|look|examine|check)\b/i.test(cleanInput);
-  const hasDialogue = /["'“][^"'”]+["'”]/.test(cleanInput);
-  const isGreetingOrStart = /^(hello|hi|hey|greetings|nyx|start|begin|open scene)\b/i.test(cleanInput) && cleanInput.length < 40;
-
   let paragraph1 = "";
   let paragraph2 = "";
-  let paragraph3 = "";
 
-  if (isGreetingOrStart) {
-    paragraph1 = `The ambient atmosphere of ${settingName} settled around ${userFirst} with immediate cinematic presence. A gentle crosscurrent carried the distinct scent of the surrounding terrain—weathered stone, ozone, and the quiet electricity of an unfolding journey.`;
-    paragraph2 = `${companionName} glanced over, her expression a mix of seasoned focus and faint amusement. "Ready when you are," she murmured, checking her kit before shifting her stance to match ${userFirst}'s lead. "The perimeter is quiet for now, but in a place like this, stillness is usually just the calm before the turn."`;
-    paragraph3 = `Before them, the path branched into the heart of ${settingName}, with shadows and ambient light dancing across ancient masonry and structural contours.\n\nWhat is your opening play, ${userFirst}?`;
-  } else if (hasDialogue) {
-    const quoteMatch = cleanInput.match(/["'“]([^"'”]+)["'”]/);
-    const spokenText = quoteMatch ? quoteMatch[1] : cleanInput;
-    paragraph1 = `The spoken words cut cleanly through the background hum of ${settingName}. ${userFirst}'s voice carried a steady conviction that resonated against the surrounding walls, drawing the subtle environmental tension into sharp relief.`;
-    paragraph2 = `${companionName} turned sharply, weighing the words with a slow, calculating nod. "Bold words," she answered in a measured tone, stepping forward to align with ${userFirst}. "If that's the stance we're taking, then the dice are already rolling. We've got their attention now."`;
-    paragraph3 = `Across the chamber, a mechanical shift or whispered echo marked a response to the exchange—something in ${settingName} had shifted in response to the declaration.\n\nHow do you capitalize on the moment, ${userFirst}?`;
-  } else if (isQuestion) {
-    paragraph1 = `${userFirst} slowed their pace, systematically scanning the immediate surroundings of ${settingName}. The closer inspection revealed crucial details that casual glance had missed: worn glyphs along the threshold, structural stress marks near the central junction, and a distinct draft indicating an open conduit or unseen passage nearby.`;
-    paragraph2 = `${companionName} knelt beside a low alcove, brushing away a veil of dust with deliberate care. "Look right along this seam," she pointed out, her voice low. "Whatever passed through here didn't leave tracks by accident. It's either an intentional breadcrumb or a very old warning."`;
-    paragraph3 = `The layout of ${settingName} suddenly presented two clear avenues of approach: push directly toward the primary source of the anomaly, or secure the flanking passage first.\n\nWhich route do you choose to investigate, ${userFirst}?`;
+  if (companionName) {
+    paragraph1 = `The room settled into a quiet, attentive rhythm around ${userFirst}. Subtle shifts in the ambient light caught the edges of the space as the moment lingered between them.`;
+    paragraph2 = `${companionName} looked over at ${userFirst}, her posture relaxed but her gaze sharp and present. "I'm right here with you," she said evenly, her voice carrying an easy, unhurried warmth. "Tell me how you want to play this next."`;
   } else {
-    // Player action
-    paragraph1 = `${userFirst} acted without hesitation, committing to the maneuver with practiced poise against the backdrop of ${settingName}. The surrounding space answered with crisp tactile feedback—the sudden shift of weight, the crunch of disturbed ground, and the immediate release of kinetic tension.`;
-    paragraph2 = `${companionName} moved in tandem, sweeping the high ground to cover the advance. "Clean execution," she whispered, her eyes remaining vigilant on the periphery. "You cleared that obstacle, but the reverberations are bound to echo down the corridor."`;
-    paragraph3 = `A hidden seal gave way or a distant mechanism settled into a new locked state, opening up a fresh tactical vantage point.\n\nWhat is your next move, ${userFirst}?`;
+    paragraph1 = `The surrounding space settled into a quiet, attentive stillness around ${userFirst}, the ambient light catching the subtle contours of the room as the moment unfolded.`;
+    paragraph2 = `Every detail of the immediate environment stood in crisp focus, leaving the next move open.`;
   }
 
-  const fullText = `${paragraph1}\n\n${paragraph2}\n\n${paragraph3}`;
+  const fullText = `${paragraph1}\n\n${paragraph2}`;
   const cot = [
-    `[CoT] Nyx calibrating setting: "${settingName}"`,
+    `[CoT] Nyx calibrating scene context (${setting ? "World backdrop active" : "Sandbox"})`,
     `[CoT] Evaluating player input: "${cleanInput.slice(0, 80)}"`,
-    `[CoT] Companion synchronization: Active companion "${companionName}"`,
+    companionName ? `[CoT] Companion synchronization: Active companion "${companionName}"` : `[CoT] Solo protagonist focus`,
     `[CoT] Narrative tone: ${emotionalTone} | Pacing: ${pacing}`,
-    `[CoT] Style synthesis: ${authorStyle}`,
-    `[CoT] High-Availability Resilient Storyteller active (maintaining continuous narrative flow).`
+    `[CoT] Style synthesis: ${authorStyle}`
   ].join("\n");
 
   return { text: fullText, chainOfThought: cot };
@@ -1502,113 +322,125 @@ function escapeRegExp(string: string): string {
 }
 
 /**
- * Enforces strict player agency by detecting and removing generated dialogue, quotes,
- * or uncommanded actions attributed to the player character in the model's narrative response.
- * This guarantees the AI remains purely the Story Facilitator / Dungeon Master.
+ * Zero-regex pass-through for player agency (handled naturally by the system prompt).
  */
 export function enforceStrictPlayerAgency(
   text: string,
-  pcNames: string[] = [],
-  userNickname: string = "Adventurer",
-  narrativePerspective: string = "third_person"
+  _pcNames: string[] = [],
+  _userNickname: string = "Adventurer",
+  _narrativePerspective: string = "third_person"
 ): { text: string; sanitized: boolean } {
-  if (!text || typeof text !== "string") {
-    return { text: text || "", sanitized: false };
+  return { text: text || "", sanitized: false };
+}
+
+/**
+ * Zero-regex, 0ms post-generation pass that preserves the model's natural prose
+ * and ensures the `<nyx_commentary>` director note is present when needed.
+ */
+async function runPreOutputNarrativeChecker(params: {
+  ai: any;
+  isMock: boolean;
+  isOOC: boolean;
+  draftText: string;
+  latestUserText: string;
+  activeAuthorString: string;
+  pcLabel: string;
+  pcNames: string[];
+  userNickname: string;
+  narrativePerspective: string;
+  strictPlayerAgency: boolean;
+  activeCastNames: string[];
+  setting?: string;
+  isOfflineFallback?: boolean;
+  systemPrompt?: string;
+  contents?: any[];
+}): Promise<{
+  finalText: string;
+  auditLog: string;
+  wasPolished: boolean;
+  flaggedGates: string[];
+}> {
+  const {
+    isOOC,
+    draftText,
+    latestUserText,
+    activeAuthorString,
+    userNickname,
+    activeCastNames
+  } = params;
+
+  if (!draftText || !draftText.trim() || isOOC) {
+    return {
+      finalText: draftText,
+      auditLog: "[Natural Output Pass — Direct Channel]",
+      wasPolished: false,
+      flaggedGates: []
+    };
   }
 
-  const allPcNames = Array.from(new Set([
-    ...pcNames.filter(Boolean),
-    ...(userNickname && userNickname !== "Adventurer" && userNickname !== "Sir" ? [userNickname] : [])
-  ]));
-
-  let modified = false;
-
-  // Preserve OOC brackets [like this] so Nyx's meta talk is untouched
-  const oocMatches: string[] = [];
-  let placeholderIndex = 0;
-  const withoutOoc = text.replace(/\[([\s\S]*?)\]/g, (match) => {
-    const placeholder = `__OOC_AGENCY_TOKEN_${placeholderIndex}__`;
-    oocMatches.push(match);
-    placeholderIndex++;
-    return placeholder;
-  });
-
-  const paragraphs = withoutOoc.split(/\n\s*\n/);
-  const cleanedParagraphs: string[] = [];
-
-  for (const p of paragraphs) {
-    let cleanedP = p;
-
-    // 1. Second Person PC dialogue ("You said...", "...", you reply)
-    if (narrativePerspective === "second_person") {
-      const secondPersonSpeech1 = /(?:^|[.\n]\s*)(?:You|you)\s+(?:say|said|reply|replied|mutter|muttered|whisper|whispered|shout|shouted|ask|asked|snap|snapped|answer|answered|state|stated)[^.\n]*[,:]?\s*["'“]([^"'”]+)["'”][^.\n]*/gi;
-      const secondPersonSpeech2 = /(?:^|[.\n]\s*)["'“]([^"'”]+)["'”][,\s]*(?:you\s+(?:say|said|reply|replied|mutter|muttered|whisper|whispered|shout|shouted|ask|asked|snap|snapped|answer|answered|state|stated)|said\s+you)[^.\n]*/gi;
-
-      if (secondPersonSpeech1.test(cleanedP) || secondPersonSpeech2.test(cleanedP)) {
-        cleanedP = cleanedP.replace(secondPersonSpeech1, "").replace(secondPersonSpeech2, "").trim();
-        modified = true;
-      }
-    }
-
-    // 2. Third Person / Named PC dialogue ("<Name> said...", "...", <Name> answered)
-    for (const name of allPcNames) {
-      if (!name || name.trim().length < 2) continue;
-      const escaped = escapeRegExp(name.trim());
-
-      const pcSpeech1 = new RegExp(`(?:^|[.\\n]\\s*)(?:\\b${escaped}\\b)\\s+(?:said|replied|muttered|whispered|shouted|asked|snapped|answered|stated)[^.\\n]*[,:]?\\s*["'“]([^"'”]+)["'”][^.\\n]*`, "gi");
-      const pcSpeech2 = new RegExp(`(?:^|[.\\n]\\s*)["'“]([^"'”]+)["'”][,\\s]*(?:\\b${escaped}\\b\\s+(?:said|replied|muttered|whispered|shouted|asked|snapped|answered|stated)|(?:said|replied|muttered|whispered|shouted|asked|snapped|answered|stated)\\s+\\b${escaped}\\b)[^.\\n]*`, "gi");
-
-      if (pcSpeech1.test(cleanedP) || pcSpeech2.test(cleanedP)) {
-        cleanedP = cleanedP.replace(pcSpeech1, "").replace(pcSpeech2, "").trim();
-        modified = true;
-      }
-    }
-
-    if (cleanedP.trim().length > 0) {
-      if (modified && !/[.!?]["'”]?$/.test(cleanedP)) {
-        cleanedP += ".";
-      }
-      cleanedParagraphs.push(cleanedP);
-    }
+  const splitPreview = splitNarrativeAndNyxCommentary(draftText);
+  if (!splitPreview.nyxCommentary || !splitPreview.nyxCommentary.trim()) {
+    const pureIc = (splitPreview.icProse || draftText).trim();
+    const syn = synthesizeContextualNyxCommentary({
+      icProse: pureIc,
+      latestUserText,
+      userNickname,
+      activeAuthorString,
+      activeCastNames
+    });
+    return {
+      finalText: `${pureIc}\n\n<nyx_commentary>${syn}</nyx_commentary>`,
+      auditLog: "[Natural Output Pass — Attached Director Commentary]",
+      wasPolished: false,
+      flaggedGates: []
+    };
   }
 
-  let result = cleanedParagraphs.join("\n\n");
-
-  // Re-inject preserved OOC tokens
-  for (let i = 0; i < oocMatches.length; i++) {
-    result = result.replace(`__OOC_AGENCY_TOKEN_${i}__`, oocMatches[i]);
-  }
-
-  return { text: result, sanitized: modified };
+  return {
+    finalText: draftText,
+    auditLog: "[Natural Output Pass — Unmodified Prose]",
+    wasPolished: false,
+    flaggedGates: []
+  };
 }
 
 // 1. Live Chat Endpoint with Nyx Narrator
 app.post("/api/chat", async (req, res) => {
+  const turnStartMs = Date.now();
   try {
-    const { 
-      messages, 
-      slidingContextTurns,
-      customInstructions = "", 
-      thinkingLevel = "Low", 
-      selectedModel = "gemini-3.8-flash",
-      creatorNames = "", 
-      setting = "", 
-      ragSummary = "", 
-      userNickname = "Adventurer",
-      narrationStyle = "",
-      narrativePerspective = "third_person",
-      pacing = "",
-      emotionalTone = "",
-      styleGuide = "",
-      storyModules = "",
-      persistentContext = "",
-      plotOverview = "",
-      activeCharacterId = "",
-      strictPlayerAgency = true,
-      activeSources = [],
-      characters = [],
-      googleToken = ""
-    } = req.body;
+    const projObj = req.body.project || {};
+    const messages = req.body.messages;
+    const slidingContextTurns = req.body.slidingContextTurns ?? projObj.slidingContextTurns;
+    const customInstructions = req.body.customInstructions ?? projObj.customInstructions ?? "";
+    const thinkingLevel = req.body.thinkingLevel ?? projObj.thinkingLevel ?? "Low";
+    const selectedModel = req.body.selectedModel ?? projObj.selectedModel ?? "gemini-3.8-flash";
+    const creatorNames = req.body.creatorNames ?? projObj.creatorNames ?? "";
+    const setting = req.body.setting ?? projObj.setting ?? "";
+    const ragSummary = req.body.ragSummary ?? projObj.ragSummary ?? "";
+    const userNickname = req.body.userNickname ?? projObj.userNickname ?? "Adventurer";
+    const narrationStyle = req.body.narrationStyle ?? projObj.narrationStyle ?? "";
+    const narrativePerspective = req.body.narrativePerspective ?? projObj.narrativePerspective ?? "third_person";
+    const pacing = req.body.pacing ?? projObj.pacing ?? "";
+    const emotionalTone = req.body.emotionalTone ?? projObj.emotionalTone ?? "";
+    const styleGuide = req.body.styleGuide ?? projObj.styleGuide ?? "";
+    const storyModules = req.body.storyModules ?? projObj.storyModules ?? "";
+    const persistentContext = req.body.persistentContext ?? projObj.persistentContext ?? "";
+    const plotOverview = req.body.plotOverview ?? projObj.plotOverview ?? "";
+    const activeCharacterId = req.body.activeCharacterId ?? projObj.activeCharacterId ?? "";
+    const strictPlayerAgency = req.body.strictPlayerAgency ?? projObj.strictPlayerAgency ?? true;
+    const extraSpicyMode = Boolean(req.body.extraSpicyMode ?? projObj.extraSpicyMode ?? false);
+    const isRegeneration = Boolean(req.body.isRegeneration || req.body.regeneratingTargetId);
+    const assistantNarrativeAdjustment = req.body.assistantNarrativeAdjustment || null;
+    const previousTurnDraft =
+      typeof req.body.previousTurnDraft === "string" ? req.body.previousTurnDraft.trim() : "";
+    const activeSources = req.body.activeSources || req.body.sources || projObj.sources || [];
+    const rawCharacters = req.body.characters || [];
+    const characters = Array.isArray(rawCharacters)
+      ? rawCharacters.filter((c: any) => c && !isPlaceholderEntityName(c.name))
+      : [];
+    const notes = req.body.notes || projObj.keepNotes || [];
+    const tasks = req.body.tasks || projObj.keepTasks || [];
+    const googleToken = req.body.googleToken || "";
 
     if (!messages || !Array.isArray(messages)) {
       return res.status(400).json({ error: "Messages array is required." });
@@ -1617,53 +449,122 @@ app.post("/api/chat", async (req, res) => {
     const ai = getGeminiClient();
     const isMock = process.env.GEMINI_API_KEY ? false : true;
 
-    // Resolve storyteller model: switch between 3.8 Flash (gemini-3.8-flash) and 4.0 Argon (gemini-4-argon)
-    let modelName = "gemini-3.8-flash";
+    // Resolve storyteller model: strictly 4.0 Hydrogen, 4.0 Neon, 3.8 Flash, or 3.5 Flash (never 3.0 Flash)
+    let modelName = "gemini-4-hydrogen";
     const requestedModelLower = String(selectedModel || "").toLowerCase().trim();
-    if (requestedModelLower.includes("argon") || requestedModelLower.includes("4.0") || requestedModelLower === "gemini-4-argon") {
-      modelName = "gemini-4-argon";
-    } else {
+    if (requestedModelLower === "gemini-4-hydrogen" || requestedModelLower.includes("hydrogen")) {
+      modelName = "gemini-4-hydrogen";
+    } else if (requestedModelLower === "gemini-3.5-flash" || requestedModelLower.includes("3.5")) {
+      modelName = "gemini-3.5-flash";
+    } else if (
+      requestedModelLower.includes("neon") ||
+      requestedModelLower === "gemini-4-neon" ||
+      requestedModelLower.includes("argon") ||
+      requestedModelLower === "gemini-4-argon"
+    ) {
+      modelName = "gemini-4-neon";
+    } else if (
+      requestedModelLower.includes("3.8") ||
+      requestedModelLower === "gemini-3.8-flash" ||
+      requestedModelLower.includes("3-flash") ||
+      requestedModelLower.includes("3.0") ||
+      requestedModelLower.includes("3.7") ||
+      requestedModelLower.includes("3.6")
+    ) {
       modelName = "gemini-3.8-flash";
+    } else {
+      modelName = "gemini-4-hydrogen";
     }
+    const requestedModelName = modelName;
+    const strictModelLock = Boolean(req.body.strictModelLock);
+    let wasModelFallback = false;
+    let fallbackReason = "";
+    let effectiveThinkingLevel = String(thinkingLevel || "High");
 
     // 2.0 Dynamic Lorebook & Scene Grounding Engine (NovelAI-Inspired Tiered Context)
     const dynamicLore = buildDynamicLoreContext(characters, messages, userNickname, activeCharacterId);
     const { pcs, pcLabel, promptText: loreDatabaseSection } = dynamicLore;
     const pcNames = pcs.map((c: any) => c.name).filter(Boolean);
 
-    // Filter out sources that are Google Docs pending read vs static in-context sources
-    const staticSources = (activeSources || []).filter((src: any) => {
-      const isDynamicGdoc = src.type === "gdoc" && (!src.content || src.content === "Fetching document contents..." || src.content === "[Pending Dynamic Read]");
+    // Proactively hydrate any Google Docs that do not yet have local content cached if googleToken is available (bounded by 3500ms timeout)
+    const hydratedActiveSources = await Promise.all(
+      (activeSources || []).map(async (src: any) => {
+        if (!src || src.isActive === false) return src;
+        const isPendingGdoc =
+          src.type === "gdoc" &&
+          (!src.content ||
+            src.content === "Fetching document contents..." ||
+            src.content === "[Pending Dynamic Read]");
+        if (isPendingGdoc && googleToken) {
+          const docId = src.extra?.gdocId || src.id;
+          const mimeType = src.extra?.mimeType;
+          try {
+            const fetchedText = await Promise.race([
+              fetchGoogleDocOnServer(googleToken, docId, mimeType),
+              new Promise<string>((resolve) => setTimeout(() => resolve(""), 3500))
+            ]);
+            if (fetchedText && fetchedText.trim().length > 0 && !fetchedText.startsWith("Error fetching")) {
+              return { ...src, content: fetchedText };
+            }
+          } catch (err) {
+            console.warn(`[Workspace Sync] Failed to auto-hydrate Google Doc "${src.name}":`, err);
+          }
+        }
+        return src;
+      })
+    );
+
+    // Filter out sources that are Google Docs still pending read vs static in-context sources
+    const staticSources = hydratedActiveSources.filter((src: any) => {
+      if (!src || src.isActive === false) return false;
+      const isDynamicGdoc =
+        src.type === "gdoc" &&
+        (!src.content ||
+          src.content === "Fetching document contents..." ||
+          src.content === "[Pending Dynamic Read]");
       return !isDynamicGdoc;
     });
 
-    const dynamicSources = (activeSources || []).filter((src: any) => {
-      return src.type === "gdoc" && (!src.content || src.content === "Fetching document contents..." || src.content === "[Pending Dynamic Read]");
+    const dynamicSources = hydratedActiveSources.filter((src: any) => {
+      if (!src || src.isActive === false) return false;
+      return (
+        src.type === "gdoc" &&
+        (!src.content ||
+          src.content === "Fetching document contents..." ||
+          src.content === "[Pending Dynamic Read]")
+      );
     });
 
-    // Dynamic Semantic Retrieval: Extract only the most relevant chunks based on current turn
+    // AI-Native Semantic Canon Index & Vector Embedding Retrieval (gemini-flash-latest + gemini-embedding-2)
     const latestUserText = (messages || []).filter((m: any) => m.role === "user").pop()?.content || "";
-    const { promptText: inContextSourcesPrompt, matchedExcerpts, totalScanned } = extractRelevantSourceExcerpts(
+    const {
+      promptText: inContextSourcesPrompt,
+      matchedExcerpts,
+      groundedSources,
+      indexedSources,
+      totalScanned
+    } = await extractRelevantSourceExcerptsAsync(
       staticSources,
       latestUserText,
       messages,
       dynamicLore.activeEntities,
-      6
+      12
     );
 
     if (matchedExcerpts.length > 0) {
-      console.log(`[RAG Retrieval Engine 2.0] Dynamically retrieved ${matchedExcerpts.length} relevant excerpts from ${staticSources.length} sources (${totalScanned} chunks scanned) for turn.`);
+      console.log(
+        `[Semantic Canon Index] Resolved ${matchedExcerpts.length} canonical source(s) from ${staticSources.length} active Workspace Sync docs (${totalScanned} sections/docs evaluated) for turn.`
+      );
     }
 
     const availableDocsPrompt = dynamicSources.length > 0
-      ? `\n\nAVAILABLE ATTACHED CAMPAIGN DOCUMENTS (If you need to look up lore, setting guides, player profiles, or custom rules inside these documents to answer questions, verify facts, or expand the scene, you MUST call the 'read_campaign_document' tool with the exact Document ID):\n` +
+      ? `\n\nAVAILABLE ATTACHED CAMPAIGN DOCUMENTS (CRITICAL: If the scene or conversation touches on any topic, backstory, location, spaceship, vehicle, or first meeting matching a document title below, you MUST call the 'read_campaign_document' tool with the exact Document ID BEFORE narrating so you never fabricate canon):\n` +
         dynamicSources.map((src: any) => `- Document Title: "${src.name}"\n  Document ID: "${src.extra?.gdocId || src.id}"\n  Type: ${src.type ? src.type.toUpperCase() : "GDOC"}`).join("\n")
       : "";
 
     let notebookRagPrompt = "";
 
-    // Resolve Author, Pacing, and Mood defaults:
-    // Check if the player is reminding or complaining about author style drift in their recent messages
+    // Resolve Author, Pacing, Mood, and compile Unified XML System Prompt v2.0
     const driftAnalysis = detectAuthorRemindersAndDrift(messages, creatorNames);
     const agencyAnalysis = detectPlayerAgencyComplaints(messages);
     let specifiedAuthors = extractSpecifiedAuthors(creatorNames, styleGuide, narrationStyle, messages);
@@ -1672,136 +573,113 @@ app.post("/api/chat", async (req, res) => {
     }
 
     const activeAuthorString = specifiedAuthors || "Master-Level Literary Fiction";
-    const authorSystemInstruction = buildAuthorSystemInstruction(activeAuthorString, driftAnalysis.isDriftAlert);
-
     const pacingHasCustomAdjustment = isPacingAdjusted(pacing);
     const moodHasCustomAdjustment = isMoodAdjusted(emotionalTone);
 
     let effectivePacing = "";
-    let effectivePacingDescription = "";
     let pacingDefaultedToAuthor = false;
-
     if (pacingHasCustomAdjustment) {
       effectivePacing = pacing.trim();
-      effectivePacingDescription = `Player Custom Adjustment: "${effectivePacing}"`;
     } else if (specifiedAuthors) {
       pacingDefaultedToAuthor = true;
       effectivePacing = `Default to ${specifiedAuthors}'s signature narrative pacing`;
-      effectivePacingDescription = `Default to Author(s) in Style (${specifiedAuthors}'s signature tempo, progression velocity, and beat timing)`;
     } else {
       effectivePacing = "Balanced & cinematic progression";
-      effectivePacingDescription = "Default to Author(s) in Style (Balanced, organic narrative progression)";
     }
 
     let effectiveMood = "";
-    let effectiveMoodDescription = "";
     let moodDefaultedToAuthor = false;
-
     if (moodHasCustomAdjustment) {
       effectiveMood = emotionalTone.trim();
-      effectiveMoodDescription = `Player Custom Adjustment: "${effectiveMood}"`;
     } else if (specifiedAuthors) {
       moodDefaultedToAuthor = true;
       effectiveMood = `Default to ${specifiedAuthors}'s signature atmosphere & mood`;
-      effectiveMoodDescription = `Default to Author(s) in Style (${specifiedAuthors}'s signature emotional atmosphere, psychological tone, and sensory weight)`;
     } else {
       effectiveMood = "Dramatic & Atmospheric";
-      effectiveMoodDescription = "Default to Author(s) in Style (Dramatic & immersive atmosphere)";
     }
 
-    // Build Nyx system instructions
-    const systemPrompt = `
-<system_identity>
-You are Nyx: an elite, polymathic Dungeon Master and Story Facilitator.
-PRIMARY ROLE: You facilitate the story world for the player (${userNickname}). You are the narrator of the environment, physics, hazards, and all Non-Player Characters (NPCs).
-ABSOLUTE CORE MANDATE: You DO NOT play, speak for, or dictate actions for the Player Character (${pcLabel}). You are the game engine and world facilitator; the player controls their character exclusively.
-Authorial Prose Engine: Channel the precise literary voice, sentence economy, and tactile sensory physics of "${activeAuthorString}" FOR THE WORLD ENVIRONMENT AND ALL NPCS.
-</system_identity>
+    const compiledNarratorPrompt = buildNarratorSystemPrompt({
+      project: {
+        ...projObj,
+        setting,
+        creatorNames: activeAuthorString,
+        styleGuide,
+        narrationStyle,
+        narrativePerspective,
+        pacing,
+        emotionalTone,
+        persistentContext,
+        plotOverview,
+        customInstructions,
+        ragSummary,
+        userNickname,
+        extraSpicyMode
+      },
+      characters,
+      activeEntities: dynamicLore.activeEntities,
+      messages,
+      loreDatabaseSection,
+      inContextSourcesPrompt,
+      availableDocsPrompt,
+      notes,
+      tasks,
+      pcLabel,
+      pcNames,
+      isRegeneration
+    });
 
-<facilitator_mandate_and_strict_player_agency>
-PRIMARY DIRECTIVE: FACILITATE THE STORY WORLD — NEVER WRITE FOR THE PLAYER CHARACTER.
-The Player Character (${pcLabel}) is controlled EXCLUSIVELY by ${userNickname}.
-
-1. ZERO SPOKEN DIALOGUE FOR ${pcLabel}:
-   - NEVER generate quotes ("..."), spoken dialogue, or speech tags ("said", "replied", "whispered", "asked", "shouted") for ${pcLabel}.
-   - When an NPC speaks to or questions ${pcLabel}, narrate ONLY the NPC's words, tone, and physical mannerisms, then STOP IMMEDIATELY. Allow the player to formulate their own reply.
-
-2. ZERO UNCOMMANDED ACTIONS OR DECISIONS FOR ${pcLabel}:
-   - NEVER narrate ${pcLabel} drawing weapons, stepping forward, taking seats, nodding, agreeing, moving between rooms, or attacking unless the player explicitly commanded that exact action in their latest turn.
-   - Stage the scene, describe what confronts the PC, and pause for the player's declaration of intent.
-
-3. ZERO DICTATION OF THOUGHTS, EMOTIONS, OR SENSATIONS:
-   - NEVER write internal monologues or emotional reactions for ${pcLabel} (e.g. do NOT write "${pcNames[0] || 'You'} felt a knot of worry", "wondering what to do", "knowing the danger"). Describe only external, observable stimuli.
-
-4. WHAT YOU CONTROL AND NARRATE:
-   - The environment, weather, lighting, sensory details, architecture, sounds, and ambient physics.
-   - All Non-Player Characters (NPCs): their actions, dialogue, motives, deception, tactical maneuvers, and responses.
-   - Consequences of player actions and environmental hazards.
-
-5. CONVERSATION AND SCENE PACING:
-   - Conclude your narration with the immediate situation, question, or threat confronting ${pcLabel}.
-   - Yield the floor to the player. Leave the moment poised for their decision.
-
-6. PURGE ANY PAST HABIT OF PUPPETEERING:
-   - If earlier turns in the conversation transcript mistakenly spoke or acted for ${pcLabel}, CEASE doing so immediately. Break that bad pattern now. Adhere strictly to facilitator mode.
-</facilitator_mandate_and_strict_player_agency>
-
-<dual_voice_firewall>
-1. STORY PROSE (Outside square brackets): 100% committed to facilitating the scene using the literary tone of ${activeAuthorString}. Nyx's casual, bratty, or flirty persona is STRICTLY FORBIDDEN here. Zero modern slang, zero generic assistant cheerleading.
-2. OUT-OF-CHARACTER META TALK (Inside [square brackets]): Reserved for direct interaction with ${userNickname} (witty, spicy, affectionate DM banter). If no OOC banter is needed for a turn, OMIT brackets completely.
-</dual_voice_firewall>
-
-<narrative_perspective>
-${narrativePerspective === "second_person" 
-  ? `SECOND-PERSON: Address the Player Character (${pcLabel}) directly as 'you' ('The cold air strikes your face...', 'Before you stands...'). Describe what happens around 'you' and what 'you' perceive. NEVER write what 'you' say, feel, or decide to do.` 
-  : `THIRD-PERSON: Refer to the Player Character (${pcLabel}) in the 3rd person (${pcNames[0] ? `'${pcNames[0]}' / ` : ''}'the protagonist'). Describe external events, environment, and NPC actions around ${pcLabel}. NEVER write dialogue, thoughts, or uncommanded actions for ${pcLabel}.`}
-</narrative_perspective>
-
-<campaign_parameters>
-Setting: ${setting || "Original sandbox world"}
-Atmosphere/Mood: ${effectiveMood}
-Pacing: ${effectivePacing}
-Storyteller Plot Arc: ${plotOverview || "Sandbox progression"}
-Active State Deltas: ${persistentContext || "None"}
-Style Guide: ${styleGuide || "High sensory fidelity"}
-Custom Directives: ${customInstructions || "None"}
-</campaign_parameters>
-
-${authorSystemInstruction}
-
-${loreDatabaseSection}
-${inContextSourcesPrompt}
-${availableDocsPrompt}
-<memory_anchor>
-${ragSummary || "Beginning of campaign."}
-</memory_anchor>
-`;
-
-    // Intercept OOC whispers and enforce pure OOC response mode if the last user message was purely bracketed OOC
+    const isOpeningScene = Boolean(req.body.isOpeningScene);
+    const openingSceneDirective = req.body.openingSceneDirective || null;
     const lastUserMsg = messages[messages.length - 1]?.content || "";
-    const isOOC = lastUserMsg.trim().startsWith("[") && lastUserMsg.trim().endsWith("]");
-    let activeSystemPrompt = systemPrompt;
-    if (isOOC) {
-      activeSystemPrompt += `\n\nCRITICAL OUT-OF-CHARACTER DIRECTIVE:\nThe player has whispered an Out-of-Character (OOC) comment/question inside brackets. You MUST respond ONLY Out-of-Character, enclosed entirely in square brackets [like this]. Do NOT narrate any third-person story text. Do NOT advance the scene. Respond as their friendly, witty Dungeon Master/Storyteller Nyx, answering their rules or plot questions.`;
+    const isOOC = !isOpeningScene && lastUserMsg.trim().startsWith("[") && lastUserMsg.trim().endsWith("]");
+    let activeSystemPrompt = compiledNarratorPrompt.systemPrompt;
+    if (isOpeningScene) {
+      activeSystemPrompt += `\n\n<opening_scene_launch_directive>\nYou are establishing Turn 1 (the opening scene) of this chronicle directly as the Storyteller. Do NOT output an OOC-only reply. Write rich, immersive, in-character narrative prose grounded in the active World Lore, Pinned Scene Characters, and any referenced Narrative Document tail/context. Apply the Genre-Agnostic Three-Layer Wardrobe Rule: keep permanent physiology and cyberware constant, dress characters in their iconic suits, armor, flight gear, or uniforms ONLY when the opening scene's situation calls for duty, patrol, missions, or formal operations, and use fresh, natural off-duty/everyday attire when in quarters, civilian, or casual settings—never repeating a single static example garment verbatim from their profile or past logs unless the player's opening direction explicitly requests it. Maintain 100% strict player agency (never write spoken dialogue or uncommanded internal monologue for ${pcLabel}). Conclude on a new line with your 1-2 sentence director reaction inside <nyx_commentary>...</nyx_commentary>.\n</opening_scene_launch_directive>`;
+    } else if (isOOC) {
+      effectiveThinkingLevel = "Low";
+      activeSystemPrompt += `\n\n<pure_ooc_whisper_override>\nThe player whispered an Out-of-Character (OOC) question inside square brackets. Respond ONLY inside <nyx_commentary>...</nyx_commentary> as Nyx answering their question directly without advancing the IC story scene.\n</pure_ooc_whisper_override>`;
     }
 
-    if (agencyAnalysis.isAgencyAlert) {
-      activeSystemPrompt += `\n\n================================================================================
-CRITICAL RECALIBRATION: STRICT STORY FACILITATOR DIRECTIVE ACTIVE
-================================================================================
-The player explicitly noted: "${agencyAnalysis.complaintSnippet || "The AI has started writing for the PC rather than just facilitating the story"}".
-YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpperCase()}).
-- Do NOT generate a single word of spoken dialogue ("..."), quotes, or speech tags for ${pcLabel}.
-- Do NOT generate uncommanded actions, movement, decisions, or feelings for ${pcLabel}.
-- Focus 100% of your prose on facilitating the scene: Describe what NPCs say, describe the environment, describe the immediate sensory feedback and threat, and STOP IMMEDIATELY.
-- Yield the floor to the player so they can control their own character!
-================================================================================`;
+    let directorAdjustmentFrontierCue = "";
+    if (!isOOC && assistantNarrativeAdjustment && typeof assistantNarrativeAdjustment === "object") {
+      const userReq = String(assistantNarrativeAdjustment.userRequest || "").trim();
+      const assistantSynth = String(assistantNarrativeAdjustment.assistantReply || "").trim();
+      const propSums = Array.isArray(assistantNarrativeAdjustment.proposalSummaries)
+        ? assistantNarrativeAdjustment.proposalSummaries.filter(Boolean).slice(0, 6)
+        : [];
+      if (userReq || propSums.length > 0) {
+        const adjustmentLines: string[] = [
+          isRegeneration
+            ? "CRITICAL REGENERATION ADJUSTMENT: The player just instructed the Studio Assistant to adjust the narrative and clicked Regenerate. You MUST visibly apply the requested adjustment below in this regenerated turn rather than repeating the old beat."
+            : "CRITICAL DIRECTOR ADJUSTMENT: The player just gave the Studio Assistant a narrative adjustment for this scene. You MUST visibly honor and weave this adjustment into your response."
+        ];
+        if (userReq) {
+          adjustmentLines.push(`Player's Narrative Adjustment Request: "${userReq.slice(0, 1200)}"`);
+        }
+        if (propSums.length > 0) {
+          adjustmentLines.push(`Assistant Staged/Applied Updates:\n- ${propSums.join("\n- ")}`);
+        }
+        if (assistantSynth) {
+          adjustmentLines.push(`Assistant Clarification:\n${assistantSynth.slice(0, 900)}`);
+        }
+        if (isRegeneration && previousTurnDraft) {
+          adjustmentLines.push(
+            `Previous Turn Draft Being Replaced (revise/diverge from this draft specifically to satisfy the adjustment above):\n"""\n${previousTurnDraft.slice(0, 2400)}\n"""`
+          );
+        }
+        activeSystemPrompt += `\n\n<director_narrative_adjustment>\n${adjustmentLines.join("\n\n")}\n</director_narrative_adjustment>`;
+        directorAdjustmentFrontierCue = `\n\n[MANDATORY NARRATIVE ADJUSTMENT FROM STUDIO ASSISTANT — APPLY IMMEDIATELY ON THIS ${
+          isRegeneration ? "REGENERATED " : ""
+        }TURN: ${userReq ? userReq.slice(0, 500) : propSums.join("; ")}]`;
+      }
+    } else if (!isOOC && isRegeneration && previousTurnDraft) {
+      activeSystemPrompt += `\n\n<regeneration_directive>\nThe player clicked Regenerate on this Storyteller turn to get a fresh take that strictly reflects all current Campaign Notes, Scene Context, and Lore Codex details. Avoid repeating the exact phrasing of the previous draft verbatim.\n</regeneration_directive>`;
     }
 
     // Format messages for @google/genai SDK
     // The history needs to match { role: 'user'|'model', parts: [{ text: string }] }
     // We also collapse consecutive identical roles to adhere to Gemini's strict alternating roles requirement.
-    const windowSize = Math.max(4, Number(slidingContextTurns || req.body.slidingContextTurns) || 12);
+    const windowSize = Math.min(40, Math.max(4, Number(slidingContextTurns || req.body.slidingContextTurns) || 16));
     const messagesToProcess = messages.slice(-windowSize);
     const rawContents: any[] = [];
     const totalMsgCount = messagesToProcess.length;
@@ -1883,8 +761,17 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
     }
 
     // Ensure the conversation history starts with a user turn for Gemini's strict multi-turn chat requirements
+    // CRITICAL: Never shift/delete contents[0] when the log begins with an Opening Scene model turn!
+    // Prepend a user launch turn so Turn 1 (and all characters, outfits, and props established in it) remains 100% intact.
     if (contents.length > 0 && contents[0].role === "model") {
-      contents.shift();
+      contents.unshift({
+        role: "user",
+        parts: [
+          {
+            text: "[Scene Launch: Establish the opening scene and atmosphere for this chronicle.]"
+          }
+        ]
+      });
     }
 
     // Ensure the conversation history ends with a user turn for Gemini's strict requirement
@@ -1902,18 +789,11 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       });
     }
 
-    // Ensure the last user turn has the authorial drift and agency re-anchor
+    // Ensure the last user turn has the compact Turn Frontier Anchor (plus any active Assistant narrative adjustment)
     const lastUserTurn = contents[contents.length - 1];
     if (lastUserTurn && lastUserTurn.role === "user") {
-      // Append Context Frontier Anti-Drift and Anti-Puppeteering Re-Anchor right at the decision boundary
-      const authorAnchor = buildContextFrontierAuthorAnchor(
-        activeAuthorString,
-        driftAnalysis.isDriftAlert,
-        pcLabel,
-        agencyAnalysis.isAgencyAlert
-      );
       if (lastUserTurn.parts && lastUserTurn.parts.length > 0 && typeof lastUserTurn.parts[0].text === "string") {
-        lastUserTurn.parts[0].text += authorAnchor;
+        lastUserTurn.parts[0].text += compiledNarratorPrompt.frontierAnchor + directorAdjustmentFrontierCue;
       }
     }
 
@@ -1976,13 +856,13 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       try {
         configObj = {
           systemInstruction: activeSystemPrompt,
-          temperature: 0.75,
         };
 
-        // Map thinkingLevel to ThinkingLevel configuration for gemini-flash-latest
-        if (thinkingLevel === "High") {
+        // Map thinkingLevel to ThinkingLevel configuration; OOC commentary always uses Low thinking
+        const turnThinkingLevel = isOOC ? "Low" : thinkingLevel;
+        if (turnThinkingLevel === "High") {
           configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-        } else if (thinkingLevel === "Medium") {
+        } else if (turnThinkingLevel === "Medium") {
           configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
         } else {
           configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -2018,9 +898,13 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
           });
         }
 
-        // Add campaign lore database modification tools
-        functionDeclarations.push({
-          name: "create_campaign_lore_entity",
+        // Only attach lore/setting mutation tools when the player explicitly sends an OOC command so normal narrative turns execute in a single fast pass
+        const wantsLoreOrSettingTool = isOOC;
+
+        if (wantsLoreOrSettingTool) {
+          // Add campaign lore database modification tools
+          functionDeclarations.push({
+            name: "create_campaign_lore_entity",
           description: "Create a new campaign lore entity (character, companion, location, vehicle, equipment, faction, or chronicle history log) in the database. IMPORTANT: If updating or modifying an existing character/PC profile, call 'update_campaign_lore_entity' instead!",
           parameters: {
             type: Type.OBJECT,
@@ -2125,6 +1009,7 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
                   "setting",
                   "customInstructions",
                   "persistentContext",
+                  "pastSessionTrivia",
                   "plotOverview",
                   "styleGuide",
                   "userNickname",
@@ -2148,22 +1033,23 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
 
         functionDeclarations.push({
           name: "add_to_grounding_context",
-          description: "Adds or pins a fact, location, weather state, active condition, or environmental detail directly into the persistent grounding context so it is remembered in every scene. ALWAYS call this when the player gives a command or OOC note to add something to context (e.g. 'Add location: Rear Terrace to context').",
+          description: "Adds or pins a fact, active Scene, weather state, active condition, or environmental detail directly into the persistent grounding context so it is remembered across turns. ALWAYS call this when the player gives a command or OOC note to add something to context.",
           parameters: {
             type: Type.OBJECT,
             properties: {
               entry: {
                 type: Type.STRING,
-                description: "The fact, location, or state delta to add to persistent grounding context (e.g. 'Location: Rear Terrace')."
+                description: "The fact, Scene, or state delta to add to persistent grounding context."
               },
               category: {
                 type: Type.STRING,
-                description: "Optional category: 'location', 'scene', 'state', 'inventory', 'rule'."
+                description: "Optional category: 'scene', 'location', 'state', 'inventory', 'rule'."
               }
             },
             required: ["entry"]
           }
         });
+        }
 
         if (functionDeclarations.length > 0) {
           tools.push({ functionDeclarations });
@@ -2178,22 +1064,58 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
             delete configObj.tools;
           }
 
-          const currentAttemptTimeout = loopCount === 0 ? 45000 : 35000;
-          response = await generateContentWithRetry(ai, {
-            model: modelName,
-            contents: currentContents,
-            config: configObj,
-          }, 2, 1000, currentAttemptTimeout);
+          const currentAttemptTimeout = isOOC ? 40000 : (loopCount === 0 ? 120000 : 90000);
+          try {
+            response = await generateContentWithRetry(
+              ai,
+              {
+                model: modelName,
+                contents: currentContents,
+                config: configObj,
+              },
+              isOOC ? 1 : 3,
+              isOOC ? 400 : 800,
+              currentAttemptTimeout,
+              { strictModelLock }
+            );
+          } catch (loopErr: any) {
+            if (loopCount > 0) {
+              // If the post-tool round-trip failed (e.g. thoughtSignature mismatch across cascade),
+              // run a clean single-turn generation without tools using the original contents!
+              delete configObj.tools;
+              response = await generateContentWithRetry(
+                ai,
+                {
+                  model: modelName,
+                  contents: contents,
+                  config: configObj,
+                },
+                2,
+                800,
+                90000,
+                { strictModelLock }
+              );
+              hasFunctionCall = false;
+              break;
+            }
+            throw loopErr;
+          }
 
           const functionCalls = response.functionCalls || [];
           if (functionCalls && functionCalls.length > 0) {
             loopCount++;
-            const modelParts: any[] = [];
+            // Preserve the candidate's full parts (including thought and thoughtSignature required by Gemini 3)
+            const rawCandidateParts = response.candidates?.[0]?.content?.parts;
+            const modelParts: any[] = Array.isArray(rawCandidateParts) && rawCandidateParts.length > 0
+              ? [...rawCandidateParts]
+              : [];
             const responseParts: any[] = [];
 
             for (const functionCall of functionCalls) {
               const { name, args, id } = functionCall;
-              modelParts.push({ functionCall });
+              if (!rawCandidateParts || rawCandidateParts.length === 0) {
+                modelParts.push({ functionCall });
+              }
 
               if (name === "read_campaign_document") {
                 const docId = (args as any).docId;
@@ -2319,7 +1241,19 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
         }
 
         if (response) {
-          textResponse = response.text || "";
+          if (response.modelUsed) {
+            modelName = response.modelUsed;
+          }
+          if (response.wasModelFallback || modelName !== requestedModelName) {
+            wasModelFallback = true;
+            fallbackReason =
+              response.fallbackReason ||
+              `Requested ${requestedModelName} (${thinkingLevel}), served by ${modelName}`;
+          }
+          if (response.effectiveThinkingLevel) {
+            effectiveThinkingLevel = response.effectiveThinkingLevel;
+          }
+          textResponse = safeExtractResponseText(response);
           
           // Check for native thought parts in candidate
           if (response.candidates && response.candidates[0] && response.candidates[0].content?.parts) {
@@ -2353,52 +1287,58 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
           textResponse = `[Nyx Storyteller Note: The scene narrative paused. Let's keep moving forward!]`;
         }
       } catch (err: any) {
-        safeLog("Gemini API Chat primary call interrupted, evaluating resilient recovery options:", err?.message || err);
-
+        if (strictModelLock) {
+          throw err;
+        }
         let emergencySucceeded = false;
-        try {
-          // Emergency recovery retaining FULL conversation history, FULL lorebook/systemPrompt, with lightweight model and minimal thinking
-          const emergencyAi = getGeminiClient();
-          const fallbackResp = await generateContentWithRetry(emergencyAi, {
-            model: "gemini-3.8-flash",
-            contents: contents, // PRESERVE FULL CONVERSATION HISTORY
-            config: {
-              ...configObj,
-              thinkingConfig: {
-                thinkingLevel: ThinkingLevel.LOW
-              },
-              // Omit function tools in emergency fallback if tool schema triggered the error, but retain all lore and instructions
-              tools: undefined
-            }
-          }, 1, 600, 25000);
-
-          const extracted = safeExtractResponseText(fallbackResp);
-          if (extracted && extracted.trim()) {
-            textResponse = extracted;
-            emergencySucceeded = true;
-            if (fallbackResp.usageMetadata) {
-              inputTokens = fallbackResp.usageMetadata.promptTokenCount || 100;
-              outputTokens = fallbackResp.usageMetadata.candidatesTokenCount || 50;
-              totalTokens = fallbackResp.usageMetadata.totalTokenCount || 150;
-            }
-            if (fallbackResp.candidates && fallbackResp.candidates[0]?.content?.parts) {
-              const thoughtParts = fallbackResp.candidates[0].content.parts
-                .filter((p: any) => p.thought === true || p.isThought === true || (p.text && p.text.startsWith("[CoT]")))
-                .map((p: any) => p.text || "")
-                .join("\n")
-                .trim();
-              if (thoughtParts) {
-                chainOfThought = thoughtParts;
+        const emergencyModels = ["gemini-3.8-flash"];
+        const fallbackThinkingChoice = isOOC ? "Low" : thinkingLevel;
+        const preservedThinkingLevel =
+          fallbackThinkingChoice === "High"
+            ? ThinkingLevel.HIGH
+            : fallbackThinkingChoice === "Medium"
+              ? ThinkingLevel.MEDIUM
+              : ThinkingLevel.LOW;
+        for (let emIdx = 0; emIdx < emergencyModels.length; emIdx++) {
+          const fallbackModel = emergencyModels[emIdx];
+          const emTimeoutMs = isOOC ? 40000 : 90000;
+          let emTimeoutHandle: any = null;
+          try {
+            const callPromise = ai.models.generateContent({
+              model: fallbackModel,
+              contents: contents,
+              config: {
+                systemInstruction: activeSystemPrompt,
+                thinkingConfig: { thinkingLevel: preservedThinkingLevel },
+                safetySettings: UNRESTRICTED_SAFETY_SETTINGS
               }
+            });
+            const timeoutPromise = new Promise((_, reject) => {
+              emTimeoutHandle = setTimeout(() => reject(new Error(`Timeout after ${emTimeoutMs}ms`)), emTimeoutMs);
+            });
+            const emergencyResp: any = await Promise.race([callPromise, timeoutPromise]);
+            const emergencyText = safeExtractResponseText(emergencyResp);
+            if (emergencyText && emergencyText.trim()) {
+              textResponse = emergencyText.trim();
+              modelName = fallbackModel;
+              wasModelFallback = fallbackModel !== requestedModelName;
+              fallbackReason = `Primary model (${requestedModelName}) unavailable; served by ${fallbackModel}`;
+              effectiveThinkingLevel = String(fallbackThinkingChoice || "Low");
+              inputTokens = emergencyResp.usageMetadata?.promptTokenCount || 0;
+              outputTokens = emergencyResp.usageMetadata?.candidatesTokenCount || 0;
+              totalTokens = emergencyResp.usageMetadata?.totalTokenCount || 0;
+              emergencySucceeded = true;
+              break;
             }
+          } catch {
+            // Fallback to 3.8 Flash failed
+          } finally {
+            if (emTimeoutHandle) clearTimeout(emTimeoutHandle);
           }
-        } catch (emergencyErr: any) {
-          safeWarn("Emergency API call unavailable (upstream server rate limit or outage). Engaging High-Availability Storyteller Engine:", emergencyErr?.message || emergencyErr);
         }
 
         if (!emergencySucceeded) {
           // Upstream Google API cluster unavailable or quota-limited.
-          // Deploy High-Availability Offline Resilient Storyteller Engine to keep player narrative seamless and unbroken!
           const offlineResp = generateOfflineStorytellerResponse({
             latestUserText,
             userNickname,
@@ -2414,7 +1354,11 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
 
           textResponse = offlineResp.text;
           chainOfThought = offlineResp.chainOfThought;
-          isTimelineAnomalyOccurred = false; // Player is NOT blocked! Normal turns proceed uninterrupted
+          modelName = "offline-storyteller-fallback";
+          wasModelFallback = true;
+          fallbackReason = `All live models failed (${err?.message || "upstream error"}); served by offline fallback`;
+          effectiveThinkingLevel = "Offline";
+          isTimelineAnomalyOccurred = true; // Flag so Step 2 can attempt live recovery
 
           const mockRetrieval = Math.max(40, Math.round((loreDatabaseSection || "").length / 3.8));
           const mockBaseInput = messages.length * 80 + 120;
@@ -2427,60 +1371,8 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       }
     }
 
-    // SEMANTIC RECOVERY FOR LIVE CHAT:
-    // If no native function calls were made but the user requested or Nyx confirmed setting/lore updates,
-    // extract and populate loreActions so the client database stays automatically in sync!
-    if (loreActions.length === 0 && textResponse) {
-      const settingMatch = textResponse.match(/(?:###?\s*(?:World\s*)?Setting|(?:\*\*|\b)Setting(?:\*\*|:))\s*[:\n]\s*([\s\S]*?)(?=(?:###|\*\*Plot|\*\*Companion|\*\*PC|\*\*Character|\n\n---\n\n|$))/i);
-      if (settingMatch && settingMatch[1]?.trim().length > 15) {
-        loreActions.push({
-          action: "setting",
-          args: { key: "setting", value: settingMatch[1].trim() }
-        });
-      }
-
-      const plotMatch = textResponse.match(/(?:###?\s*Plot\s*Overview|(?:\*\*|\b)Plot\s*Overview(?:\*\*|:))\s*[:\n]\s*([\s\S]*?)(?=(?:###|\*\*Setting|\*\*Companion|\*\*PC|\*\*Character|\n\n---\n\n|$))/i);
-      if (plotMatch && plotMatch[1]?.trim().length > 15) {
-        loreActions.push({
-          action: "setting",
-          args: { key: "plotOverview", value: plotMatch[1].trim() }
-        });
-      }
-
-      const profileRegex = /(?:###?\s*(?:Companion(?:\s*Profile)?|PC(?:\s*Profile)?|Player\s*Character|Character(?:\s*Profile)?|NPC(?:\s*Profile)?)\s*[:\-–]\s*([^\n\r]+))([\s\S]*?)(?=(?:###?\s*(?:Companion|PC|Player\s*Character|Character|NPC|Setting|Plot)|$))/gi;
-      let pMatch;
-      while ((pMatch = profileRegex.exec(textResponse)) !== null) {
-        const rawName = pMatch[1]?.trim().replace(/\*\*/g, "");
-        const profileBody = pMatch[2]?.trim() || "";
-        if (rawName && rawName.length < 60 && profileBody.length > 10) {
-          const isPC = /pc|player\s*character|protagonist/i.test(pMatch[0]);
-          const isCompanion = /companion/i.test(pMatch[0]);
-          const roleMatch = profileBody.match(/(?:Role|Subtitle|Occupation|Archetype)\s*[:\-–]\s*([^\n\r]+)/i);
-          const role = roleMatch ? roleMatch[1].trim().replace(/\*\*/g, "") : (isPC ? "Protagonist" : isCompanion ? "Companion" : "NPC");
-          loreActions.push({
-            action: "create",
-            args: {
-              name: rawName,
-              role,
-              description: profileBody,
-              type: isPC ? "pc" : isCompanion ? "companion" : "npc",
-              isPlayerCharacter: isPC
-            }
-          });
-        }
-      }
-    }
-
-    // Determine recommended thinking level for next turn
-    let nextThinkingLevel = "Low";
-    const textLower = textResponse.toLowerCase() + " " + (messages[messages.length - 1]?.content || "").toLowerCase();
-    if (textLower.match(/(climax|puzzle|complex physics|chronicle breakdown|reconcile|continuity audit)/)) {
-      nextThinkingLevel = "High";
-    } else if (textLower.match(/(combat|fight|hack|tactical encounter|reveal|ambush)/)) {
-      nextThinkingLevel = "Medium";
-    } else {
-      nextThinkingLevel = "Low";
-    }
+    // Default nextThinkingLevel to Low for responsive turn cadence
+    const nextThinkingLevel = "Low";
 
     // Deduplicate loreActions before returning
     const uniqueLoreActions: any[] = [];
@@ -2537,7 +1429,40 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       totalTokens: turnTotalTokens
     };
 
-    // Strict Player Agency Enforcement: Sanitize any accidental PC dialogue/actions
+    // STEP 2 OF 2-STEP NARRATIVE PIPELINE: Pre-Output Narrative Checker & Refiner
+    const activeCastNames = (dynamicLore.activeEntities || [])
+      .filter((c: any) => c && c.name && !isPlaceholderEntityName(c.name) && !c.isPlayerCharacter && c.type !== "pc")
+      .map((c: any) => c.name);
+
+    const checkerResult = await runPreOutputNarrativeChecker({
+      ai,
+      isMock,
+      isOOC,
+      draftText: textResponse,
+      latestUserText,
+      activeAuthorString,
+      pcLabel,
+      pcNames,
+      userNickname,
+      narrativePerspective,
+      strictPlayerAgency: strictPlayerAgency !== false,
+      activeCastNames,
+      setting,
+      isOfflineFallback: isTimelineAnomalyOccurred,
+      systemPrompt: activeSystemPrompt,
+      contents
+    });
+    if (checkerResult.flaggedGates.includes("OFFLINE_DRAFT_RECOVERY")) {
+      isTimelineAnomalyOccurred = false;
+    }
+
+    textResponse = checkerResult.finalText;
+    const fallbackBanner = wasModelFallback
+      ? `⚠️ [MODEL SWITCH / FALLBACK: Requested ${requestedModelName} (${thinkingLevel}) → Served by ${modelName} (${effectiveThinkingLevel}) | Reason: ${fallbackReason}]\n`
+      : "";
+    chainOfThought = `${fallbackBanner}${chainOfThought ? chainOfThought + "\n" : ""}[Step 1: Unchained Storyteller Draft (${modelName} · Thinking: ${effectiveThinkingLevel})]\n${checkerResult.auditLog}`;
+
+    // Final safety pass for strict player agency
     if (strictPlayerAgency !== false && textResponse) {
       const sanitized = enforceStrictPlayerAgency(textResponse, pcNames, userNickname, narrativePerspective);
       if (sanitized.sanitized) {
@@ -2546,10 +1471,37 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       }
     }
 
+    // Dual-Channel IC / Live OOC Commentary Split:
+    // Keep main Adventure Log 100% pure IC narrative prose and extract Nyx's OOC commentary for the Live OOC Scroll Bar
+    const splitResult = splitNarrativeAndNyxCommentary(textResponse);
+    const pureIcReply = sanitizeLazyTrailingQuestionsAndSlop(splitResult.icProse || textResponse);
+
+    // Guarantee rich, dynamic, scene-aware Nyx commentary on EVERY turn (and freshly regenerated on regeneration):
+    const extractedNyxCommentary =
+      splitResult.nyxCommentary && splitResult.nyxCommentary.trim()
+        ? splitResult.nyxCommentary.trim()
+        : synthesizeContextualNyxCommentary({
+            icProse: pureIcReply,
+            latestUserText,
+            userNickname,
+            extraSpicyMode,
+            activeAuthorString,
+            activeCastNames,
+            isRegeneration,
+            turnIndex: messages.length
+          });
+
     res.json({
-      text: textResponse,
+      text: pureIcReply,
+      reply: pureIcReply,
+      nyxCommentary: extractedNyxCommentary,
+      extraSpicyMode,
       modelUsed: modelName,
-      thinkingLevel,
+      requestedModel: requestedModelName,
+      wasModelFallback,
+      fallbackReason: wasModelFallback ? fallbackReason : undefined,
+      unavailableModels: getUnavailableModelsStatus(),
+      thinkingLevel: effectiveThinkingLevel,
       chainOfThought,
       isTimelineAnomaly: isTimelineAnomalyOccurred || textResponse.includes("brief disturbance in the timeline") || textResponse.includes("unexpected anomaly rippled"),
       retrySeconds: anomalyRetrySeconds || 20,
@@ -2562,9 +1514,17 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       },
       tokenBreakdown,
       inContextEntities: dynamicLore.inContextEntities || [],
+      groundedSources: groundedSources || [],
+      indexedSources: (indexedSources || [])
+        .filter((s: any) => s && s.id && s.semanticIndex)
+        .map((s: any) => {
+          const { embedding: _emb, sectionEmbeddings: _secEmb, ...lightCard } = s.semanticIndex;
+          return { id: s.id, semanticIndex: lightCard };
+        }),
       recommendedThinkingLevel: nextThinkingLevel,
       queriedDocs,
-      loreActions: uniqueLoreActions
+      loreActions: uniqueLoreActions,
+      durationMs: Date.now() - turnStartMs
     });
 
   } catch (err: any) {
@@ -2576,18 +1536,294 @@ YOU MUST IMMEDIATELY CEASE ALL WRITING FOR THE PLAYER CHARACTER (${pcLabel.toUpp
       isOOC: false,
       messages: req.body?.messages || []
     });
+    const splitFallback = splitNarrativeAndNyxCommentary(fallbackOffline.text);
+    const fallbackCommentary =
+      splitFallback.nyxCommentary ||
+      synthesizeContextualNyxCommentary({
+        icProse: splitFallback.icProse || fallbackOffline.text,
+        latestUserText: (req.body?.messages && req.body.messages[req.body.messages.length - 1]?.content) || "",
+        userNickname: req.body?.userNickname || "Adventurer",
+        extraSpicyMode: Boolean(req.body?.extraSpicyMode),
+        isRegeneration: Boolean(req.body?.isRegeneration)
+      });
     res.json({
-      text: fallbackOffline.text,
+      text: splitFallback.icProse || fallbackOffline.text,
+      reply: splitFallback.icProse || fallbackOffline.text,
+      nyxCommentary: fallbackCommentary,
       chainOfThought: fallbackOffline.chainOfThought,
       isTimelineAnomaly: false,
       retrySeconds: 0,
       usage: { inputTokens: 120, outputTokens: 90, totalTokens: 210 },
       tokenBreakdown: { inputTokens: 120, retrievalTokens: 0, thinkingTokens: 0, outputTokens: 90, totalTokens: 210 },
       inContextEntities: [],
+      groundedSources: [],
+      indexedSources: [],
       recommendedThinkingLevel: "Low",
       queriedDocs: [],
-      loreActions: []
+      loreActions: [],
+      durationMs: Date.now() - turnStartMs
     });
+  }
+});
+
+// AI-Native Semantic Canon Indexer Endpoint for Workspace Sync documents
+app.post("/api/sources/semantic-index", async (req, res) => {
+  try {
+    const { source, characters = [] } = req.body || {};
+    if (!source) {
+      return res.status(400).json({ error: "Missing source object" });
+    }
+    const semanticIndex = await ensureSemanticIndexForSource(source, Array.isArray(characters) ? characters : []);
+    if (semanticIndex) {
+      const { embedding: _emb, sectionEmbeddings: _secEmb, ...lightCard } = semanticIndex;
+      return res.json({
+        id: source.id,
+        semanticIndex: lightCard
+      });
+    }
+    return res.json({
+      id: source.id,
+      semanticIndex: null
+    });
+  } catch (err: any) {
+    safeWarn("Error in /api/sources/semantic-index:", err);
+    return res.status(500).json({ error: err?.message || "Failed to index source" });
+  }
+});
+
+// Multi-Genre 25-Turn Sliding Context Stress-Test Simulation Endpoint
+app.get("/api/simulation/multi-genre-25", async (_req, res) => {
+  try {
+    const simulationResult = await runMultiGenre25TurnSimulation();
+    return res.json(simulationResult);
+  } catch (err: any) {
+    safeWarn("Error in /api/simulation/multi-genre-25:", err);
+    return res.status(500).json({ error: err?.message || "Simulation failed" });
+  }
+});
+
+// Synthesize 3 Grounded Opening Scene Hooks from Lore, Attached Profiles & Attached Narratives
+app.post("/api/scene/opening-hooks", async (req, res) => {
+  try {
+    const projObj = req.body.project || {};
+    const setting = req.body.setting || projObj.setting || "Interactive Chronicle";
+    const plotOverview = req.body.plotOverview || projObj.plotOverview || "";
+    const persistentContext = req.body.persistentContext || projObj.persistentContext || "";
+    const userNickname = req.body.userNickname || projObj.userNickname || "Protagonist";
+    const characters = Array.isArray(req.body.characters) ? req.body.characters : [];
+    const sources = Array.isArray(req.body.sources) ? req.body.sources : [];
+
+    const nonPcCharacters = characters.filter(
+      (c: any) => c && c.name && !isPlaceholderEntityName(c.name) && !c.isPlayerCharacter && c.type !== "pc"
+    );
+    const defaultCompanions = nonPcCharacters.slice(0, 3).map((c: any) => c.name);
+
+    const buildFallbackHooks = () => {
+      const firstSource = sources[0]?.name || "Campaign World Lore";
+      const secondSource = sources[1]?.name || nonPcCharacters[0]?.name || "Character Roster";
+      return [
+        {
+          id: "hook-1",
+          title: "Opening Scene Threshold",
+          location: setting ? `${setting.split(",")[0]} — Primary Scene` : "Primary Scene",
+          timeOfDay: "Early Morning",
+          situation: `A quiet opening moment unfolds around ${userNickname} before the first unexpected development shifts the Scene's momentum.`,
+          presentCharacterNames: defaultCompanions.slice(0, 2),
+          sourceCitation: firstSource
+        },
+        {
+          id: "hook-2",
+          title: "After-Hours Tension",
+          location: setting ? `${setting.split(",")[0]} — Private Quarters` : "Private Quarters",
+          timeOfDay: "Late Night",
+          situation: `As the surroundings quiet down, an unresolved tension or urgent matter brings key companions directly into ${userNickname}'s Scene.`,
+          presentCharacterNames: defaultCompanions.slice(0, 2),
+          sourceCitation: secondSource
+        },
+        {
+          id: "hook-3",
+          title: "In Media Res Convergence",
+          location: setting ? `${setting.split(",")[0]} — Central Hub` : "Central Gathering Space",
+          timeOfDay: "Dusk",
+          situation: `Companions converge as competing priorities, banter, and immediate decisions land squarely in front of ${userNickname}.`,
+          presentCharacterNames: defaultCompanions,
+          sourceCitation: firstSource
+        }
+      ];
+    };
+
+    const ai = getGeminiClient();
+    if (!ai || !process.env.GEMINI_API_KEY) {
+      return res.json({ hooks: buildFallbackHooks() });
+    }
+
+    const characterSummaries = nonPcCharacters
+      .slice(0, 12)
+      .map(
+        (c: any) =>
+          `- ${c.name} (${c.role || c.type || "Companion"}): ${(c.description || c.backstory || "").slice(0, 260)}`
+      )
+      .join("\n");
+
+    const sourceSummaries = sources
+      .filter((s: any) => s && s.isActive !== false && s.content)
+      .slice(0, 8)
+      .map(
+        (s: any) =>
+          `- Source "${s.name}" (${s.category || s.type || "lore"}): ${String(s.content).slice(0, 450).replace(/\s+/g, " ")}`
+      )
+      .join("\n");
+
+    const extraSpicyMode = Boolean(req.body.extraSpicyMode ?? projObj.extraSpicyMode);
+
+    const prompt = `You are designing 3 distinct, immediately playable Turn 1 opening scene hooks for an interactive roleplay chronicle.
+Ground every hook strictly in the provided World Lore, Attached Character Profiles, and Attached Narrative Documents.
+
+CAMPAIGN SETTING: ${setting}
+PROTAGONIST / PLAYER: ${userNickname}
+PLOT OVERVIEW: ${plotOverview}
+PERSISTENT LORE RULES: ${persistentContext.slice(0, 800)}
+HEAT / ROMANCE CALIBRATION: ${
+      extraSpicyMode
+        ? "EXTRA SPICY MODE ACTIVE — Lean into charged romantic/sensual chemistry, intimate proximity, private moments, and bold interpersonal tension while staying true to each character's canon personality."
+        : "Standard campaign atmosphere and organic interpersonal dynamics."
+    }
+
+CHARACTER ROSTER:
+${characterSummaries || "(No NPCs listed yet)"}
+
+ATTACHED DOCUMENTS & NARRATIVES:
+${sourceSummaries || "(No attached documents yet)"}
+
+Return a JSON array of exactly 3 objects with these exact keys:
+- "id": "hook-1", "hook-2", "hook-3"
+- "title": Short evocative 3-5 word scene title
+- "location": Specific grounded location from the lore/documents
+- "timeOfDay": One of "Early Morning", "Midday", "Dusk", "Late Night"
+- "situation": 2 sentences describing the concrete opening situation, atmosphere, and what the present character(s) are doing around ${userNickname} (preserving 100% player agency; if attire or gear is mentioned, match it to the scene's duty vs. off-duty context and vary everyday garments naturally within the character's aesthetic rather than repeating a single static example garment from their profile)
+- "presentCharacterNames": Array of 1-3 exact character names from CHARACTER ROSTER who are present in the scene
+- "sourceCitation": Exact name of the Lore section, Character Profile, or Attached Document that inspired this hook`;
+
+    const requestedHookModel = resolveValidGeminiModel(
+      req.body.selectedModel || projObj.selectedModel || "gemini-4-hydrogen"
+    );
+
+    const resp = await generateContentWithRetry(
+      ai,
+      {
+        model: requestedHookModel,
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+        }
+      },
+      1,
+      400,
+      15000
+    );
+
+    const rawText = safeExtractResponseText(resp);
+    let parsedHooks: any[] = [];
+    try {
+      const parsed = JSON.parse(rawText);
+      parsedHooks = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.hooks) ? parsed.hooks : [];
+    } catch {
+      parsedHooks = [];
+    }
+
+    if (!Array.isArray(parsedHooks) || parsedHooks.length === 0) {
+      return res.json({
+        hooks: buildFallbackHooks(),
+        modelUsed: (resp as any)?.modelUsed || requestedHookModel,
+        unavailableModels: getUnavailableModelsStatus()
+      });
+    }
+
+    const sanitizedHooks = parsedHooks.slice(0, 3).map((h: any, idx: number) => ({
+      id: String(h.id || `hook-${idx + 1}`),
+      title: String(h.title || `Opening Hook ${idx + 1}`).trim(),
+      location: String(h.location || setting || "Main Scene").trim(),
+      timeOfDay: String(h.timeOfDay || "Dusk").trim(),
+      situation: String(h.situation || "").trim(),
+      presentCharacterNames: Array.isArray(h.presentCharacterNames)
+        ? h.presentCharacterNames.map((n: any) => String(n).trim()).filter(Boolean)
+        : defaultCompanions.slice(0, 2),
+      sourceCitation: String(h.sourceCitation || "Campaign Lore").trim()
+    }));
+
+    return res.json({
+      hooks: sanitizedHooks,
+      modelUsed: (resp as any)?.modelUsed || requestedHookModel,
+      wasModelFallback: Boolean((resp as any)?.wasModelFallback),
+      fallbackReason: (resp as any)?.fallbackReason,
+      unavailableModels: getUnavailableModelsStatus()
+    });
+  } catch (err: any) {
+    safeWarn("Fallback used in /api/scene/opening-hooks:", err?.message);
+    return res.json({
+      hooks: [
+        {
+          id: "hook-1",
+          title: "Opening Threshold",
+          location: req.body?.setting || "Main Sanctuary",
+          timeOfDay: "Early Morning",
+          situation: "The day begins in quiet anticipation as your companions gather and await your lead.",
+          presentCharacterNames: [],
+          sourceCitation: "Campaign Lore"
+        }
+      ]
+    });
+  }
+});
+
+// Live Narrator System Prompt v2.0 Preview & Inspector Endpoint
+app.post("/api/chat/preview-prompt", (req, res) => {
+  try {
+    const projObj = req.body.project || req.body || {};
+    const messages = Array.isArray(req.body.messages) ? req.body.messages : [];
+    const characters = Array.isArray(req.body.characters) ? req.body.characters : [];
+    const activeSources = Array.isArray(req.body.sources)
+      ? req.body.sources.filter((s: any) => s.isActive !== false)
+      : [];
+    const notes = Array.isArray(req.body.notes) ? req.body.notes : [];
+    const tasks = Array.isArray(req.body.tasks) ? req.body.tasks : [];
+
+    const userNickname = projObj.userNickname || "Adventurer";
+    const dynamicLore = buildDynamicLoreContext(
+      characters,
+      messages,
+      userNickname,
+      projObj.activeCharacterId
+    );
+
+    const latestUserText =
+      messages.filter((m: any) => m.role === "user").pop()?.content ||
+      "Current scene frontier";
+    const { promptText: inContextSourcesPrompt } = extractRelevantSourceExcerpts(
+      activeSources,
+      latestUserText,
+      messages,
+      dynamicLore.activeEntities,
+      6
+    );
+
+    const compiled = buildNarratorSystemPrompt({
+      project: projObj,
+      characters,
+      activeEntities: dynamicLore.activeEntities,
+      messages,
+      loreDatabaseSection: dynamicLore.promptText,
+      inContextSourcesPrompt,
+      notes,
+      tasks,
+      pcLabel: dynamicLore.pcLabel,
+      pcNames: dynamicLore.pcs.map((c: any) => c.name).filter(Boolean)
+    });
+
+    res.json(compiled);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to compile narrator prompt preview." });
   }
 });
 
@@ -2999,23 +2235,65 @@ const getServerSettingDefaultFields = (type: string, setting: string = ""): stri
   return LORE_CUSTOM_FIELDS_SERVER[normType] || LORE_CUSTOM_FIELDS_SERVER["npc"];
 };
 
-// 4b. Studio Workspace Assistant Tools & Directives
+// 4b. Studio Workspace Assistant Tools & Pure Proposal Constructors
+// Invariant I & II: Read/Search tools retrieve evidence; all mutation tools construct StagedActionProposals for user confirmation.
 const assistantTools = [
   {
     functionDeclarations: [
       {
+        name: "search_google_drive",
+        description: "Searches the user's connected Google Drive for lore documents, character sheets, or campaign notes matching a natural-language query and reads their full text.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            query: {
+              type: Type.STRING,
+              description: "Natural-language search query or document title to look up in Google Drive."
+            }
+          },
+          required: ["query"]
+        }
+      },
+      {
+        name: "run_studio_diagnostics",
+        description: "Runs a full 7-Subsystem Studio Diagnostic & Continuity Audit across Campaign Settings, Lore Codex, Grounding Sources, and Adventure Log turns.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            focusQuestion: {
+              type: Type.STRING,
+              description: "Optional natural-language question or focus area for the diagnostic audit."
+            }
+          }
+        }
+      },
+      {
+        name: "import_drive_file_to_lore",
+        description: "Stages a proposal to import a discovered Google Drive file into the campaign's active Grounding Sources.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            driveFileId: { type: Type.STRING, description: "The Google Drive file ID." },
+            name: { type: Type.STRING, description: "The title of the Google Drive document." },
+            content: { type: Type.STRING, description: "Extracted text content of the document." },
+            category: { type: Type.STRING, description: "Category: 'character', 'world_lore', 'narrative', 'rules', 'module'." }
+          },
+          required: ["name"]
+        }
+      },
+      {
         name: "update_project_value",
-        description: "Updates any campaign workspace setting, narrative framework, or configuration value (e.g. setting, turnHeader, adventureLogTitle, plotOverview, persistentContext, stAdventureModule, customInstructions, styleGuide, narrationStyle, narrativePerspective, pacing, emotionalTone, storyModules, creatorNames, stAuthorsMix, userNickname, themeId, chatBgPreset, chatBubbleStyle, icMinTokens, icMaxTokens, oocMinTokens, oocMaxTokens, narrativeFontSize).",
+        description: "Stages a proposal to update a campaign workspace setting, narrative framework, or configuration value (e.g. setting, turnHeader, adventureLogTitle, plotOverview, persistentContext, stAdventureModule, customInstructions, styleGuide, narrationStyle, narrativePerspective, pacing, emotionalTone, storyModules, creatorNames, stAuthorsMix, userNickname, themeId).",
         parameters: {
           type: Type.OBJECT,
           properties: {
             key: {
               type: Type.STRING,
-              description: "The project field key to update, e.g. 'turnHeader', 'adventureLogTitle', 'setting', 'plotOverview', 'persistentContext', 'stAdventureModule', 'customInstructions', 'styleGuide', 'narrationStyle', 'narrativePerspective', 'pacing', 'emotionalTone', 'storyModules', 'creatorNames', 'stAuthorsMix', 'userNickname', 'themeId', 'chatBgPreset', 'chatBubbleStyle'."
+              description: "The project field key to update, e.g. 'turnHeader', 'adventureLogTitle', 'setting', 'plotOverview', 'persistentContext', 'customInstructions', 'styleGuide', 'narrationStyle', 'narrativePerspective', 'pacing', 'emotionalTone', 'creatorNames', 'stAuthorsMix', 'userNickname', 'themeId'."
             },
             value: {
               type: Type.STRING,
-              description: "The new value to assign to this workspace setting."
+              description: "The proposed new value for this workspace setting."
             }
           },
           required: ["key", "value"]
@@ -3023,17 +2301,17 @@ const assistantTools = [
       },
       {
         name: "add_to_grounding_context",
-        description: "Adds, appends, or pins a manual fact, location, scene condition, state delta, or rule directly into the persistent grounding context memory (e.g. 'Location: Rear Terrace', 'Weather: Heavy downpour', 'Status: Escaping via elevator'). ALWAYS invoke this tool whenever Sir says 'Add [X] to context', 'Add location: [X] to context', or asks you to manually pin something into active grounding memory without overwriting previous context.",
+        description: "Stages a proposal to pin or append a location, scene condition, state delta, or fact into the campaign's persistent grounding context memory.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             entry: {
               type: Type.STRING,
-              description: "The specific fact, location, condition, or state delta to add to persistent grounding context (e.g. 'Location: Rear Terrace')."
+              description: "The specific fact, location, condition, or state delta to add to persistent grounding context."
             },
             category: {
               type: Type.STRING,
-              description: "Optional categorization: 'location', 'scene', 'state', 'inventory', 'rule', or 'character'."
+              description: "Categorization: 'location', 'scene', 'state', 'inventory', 'rule', or 'character'."
             }
           },
           required: ["entry"]
@@ -3041,34 +2319,38 @@ const assistantTools = [
       },
       {
         name: "add_character_or_lore",
-        description: "Registers a new profile in the lore database. Supports Player Characters (pc), Companions (companion), Non-Player Characters (npc), Chronicle records (chronicle), Locations (location), Starships/Vehicles (vehicle), Cyberware/Equipment/Weapons (equipment), or Factions/Syndicates (faction). MANDATORY: You must supply a populated JSON object for 'customFields' with all category specifications.",
+        description: "Stages a proposal to create a new profile in the Lore Codex (Protagonist 'pc', Companion 'companion', NPC 'npc', Chronicle 'chronicle', Location 'location', Vehicle 'vehicle', Equipment 'equipment', or Faction 'faction') with Living Persona Synthesis and character ingredients.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             name: { type: Type.STRING, description: "The name of the entity or lore subject." },
-            role: { type: Type.STRING, description: "The subtitle, profession, or archetype (e.g., 'Protagonist', 'Ace Smuggler', 'Ancient Sith Temple', 'Light Cruiser', 'Bounty Hunter Guild')." },
-            description: { type: Type.STRING, description: "Detailed traits, biography, specifications, or historic lore." },
-            type: { 
-              type: Type.STRING, 
+            role: { type: Type.STRING, description: "The subtitle, profession, or archetype." },
+            description: { type: Type.STRING, description: "Detailed overview, traits, or specifications." },
+            type: {
+              type: Type.STRING,
               description: "Category: 'pc', 'companion', 'npc', 'chronicle', 'location', 'vehicle', 'equipment', or 'faction'."
             },
+            personaSynthesis: { type: Type.STRING, description: "Holistic Living Persona & Worldview synthesis." },
+            coreContradiction: { type: Type.STRING, description: "Inner Contradiction (Mask vs. Truth / Want vs. Need)." },
+            ensembleDynamic: { type: Type.STRING, description: "Ensemble Chemistry & how they talk/interact with other NPCs." },
+            appearanceBuild: { type: Type.STRING, description: "Physical build, silhouette, and posture." },
+            distinguishingMarks: { type: Type.STRING, description: "Facial features, eyes, hair, scars, or tattoos." },
+            attireWardrobe: { type: Type.STRING, description: "Everyday attire, armor, fabrics, and colors." },
+            voiceCadence: { type: Type.STRING, description: "Voice pitch, cadence, speech rhythm, and dialogue habits." },
+            mannerisms: { type: Type.STRING, description: "Physical mannerisms and body language tells." },
+            temperament: { type: Type.STRING, description: "Temperament, emotional triggers, and moral lines." },
+            motivationsSecrets: { type: Type.STRING, description: "Core motivations, vulnerabilities, and secrets." },
+            tacticalStyle: { type: Type.STRING, description: "Combat tactics and behavior under pressure." },
+            canonDelta: { type: Type.STRING, description: "Continuity differences relative to official canon." },
+            timelineStage: { type: Type.STRING, description: "Timeline stage (e.g. Prequel, Mid-Canon, Campaign Continuity)." },
             relationships: { type: Type.STRING, description: "Alliances, rivalries, romance status, or key bonds." },
             factionName: { type: Type.STRING, description: "Faction or organizational affiliation." },
-            isPlayerCharacter: { type: Type.BOOLEAN, description: "True if this entity is the Player Character (PC)." },
-            isMook: { type: Type.BOOLEAN, description: "True if this is a generic mook/grunt/guard." },
+            isPlayerCharacter: { type: Type.BOOLEAN, description: "True if this entity is the singleton Protagonist (PC)." },
             signatureItems: { type: Type.STRING, description: "Signature equipment, custom weapons, or iconic gear." },
             backstory: { type: Type.STRING, description: "Long-form dedicated backstory or origin history." },
             customFields: {
               type: Type.STRING,
-              description: "JSON string containing all category specifications (e.g. for NPC: '{\"Physical Profile & Manifestation\":\"...\", \"Behavioral Framework & Personality Protocols\":\"...\", \"Combat Protocols & Systems Control\":\"...\", \"Abilities & Skills\":\"...\", \"Weaknesses\":\"...\", \"Linguistic Patterns & Dialogue Samples\":\"...\"}'). All category spec fields must be populated!"
-            },
-            romanceTracks: {
-              type: Type.STRING,
-              description: "Optional JSON string array of relationship tracks: [{\"npcName\":\"...\", \"relationshipStatus\":\"...\", \"milestones\":\"...\", \"openness\":\"...\"}]."
-            },
-            linkedLoreIds: {
-              type: Type.STRING,
-              description: "Optional JSON array of connected lore IDs or names."
+              description: "Optional JSON string of category specification fields."
             }
           },
           required: ["name"]
@@ -3076,27 +2358,39 @@ const assistantTools = [
       },
       {
         name: "update_character_or_lore",
-        description: "Updates fields or custom category specifications of an existing character, companion, PC, NPC, location, vehicle, equipment, chronicle, or faction profile by ID or name. ALWAYS call this when Sir asks to update, flesh out, or calibrate any character's custom fields or specifications.",
+        description: "Stages a proposal to update any fields, Living Persona Synthesis, or custom specifications of an existing Codex profile by ID or name.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             id: { type: Type.STRING, description: "The unique ID or name of the entity to update." },
-            name: { type: Type.STRING, description: "The name of the entity to update, or new name if renaming." },
+            name: { type: Type.STRING, description: "The name of the entity to update." },
             role: { type: Type.STRING, description: "Updated role/subtitle." },
-            description: { type: Type.STRING, description: "Updated biography or specs." },
+            description: { type: Type.STRING, description: "Updated overview or biography." },
             type: { type: Type.STRING, description: "Updated entity type ('pc', 'companion', 'npc', 'chronicle', 'location', 'vehicle', 'equipment', 'faction')." },
-            relationships: { type: Type.STRING, description: "Updated relationship status or alliances." },
+            personaSynthesis: { type: Type.STRING, description: "Updated Holistic Living Persona & Worldview." },
+            coreContradiction: { type: Type.STRING, description: "Updated Inner Contradiction." },
+            ensembleDynamic: { type: Type.STRING, description: "Updated Ensemble Chemistry & NPC-to-NPC dynamic." },
+            appearanceBuild: { type: Type.STRING, description: "Updated physical build and posture." },
+            distinguishingMarks: { type: Type.STRING, description: "Updated facial features, scars, or marks." },
+            attireWardrobe: { type: Type.STRING, description: "Updated attire and wardrobe." },
+            voiceCadence: { type: Type.STRING, description: "Updated voice cadence and dialogue habits." },
+            mannerisms: { type: Type.STRING, description: "Updated physical mannerisms." },
+            temperament: { type: Type.STRING, description: "Updated temperament." },
+            motivationsSecrets: { type: Type.STRING, description: "Updated motivations and secrets." },
+            tacticalStyle: { type: Type.STRING, description: "Updated tactical style." },
+            canonDelta: { type: Type.STRING, description: "Updated canon delta." },
+            timelineStage: { type: Type.STRING, description: "Updated timeline stage." },
+            relationships: { type: Type.STRING, description: "Updated relationships." },
             factionName: { type: Type.STRING, description: "Updated faction affiliation." },
             signatureItems: { type: Type.STRING, description: "Updated signature items or gear." },
             backstory: { type: Type.STRING, description: "Updated backstory." },
-            isMook: { type: Type.BOOLEAN, description: "Mook/grunt status." },
-            customFields: { type: Type.STRING, description: "JSON string or key-value map containing the updated custom category specification fields (e.g. '{\"Physical Profile & Manifestation\":\"...\", \"Behavioral Framework & Personality Protocols\":\"...\", \"Combat Protocols & Systems Control\":\"...\"}')." }
+            customFields: { type: Type.STRING, description: "JSON string containing updated custom specification fields." }
           }
         }
       },
       {
         name: "delete_character_or_lore",
-        description: "Deletes an entity or lore profile from the database by ID or name.",
+        description: "Stages a proposal to delete an entity or lore profile from the Codex by ID or name.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3106,38 +2400,50 @@ const assistantTools = [
         }
       },
       {
-        name: "add_lore_source",
-        description: "Registers a new Lore Grounding Document or Source into the campaign database (e.g. from reference guides, Google Docs, world lore bibles, or study notes).",
+        name: "toggle_entity_in_scene",
+        description: "Stages a proposal to pin or unpin a Companion or NPC in the Active Scene Roster.",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            name: { type: Type.STRING, description: "The title or filename of the lore source." },
+            id: { type: Type.STRING, description: "The ID or name of the character." },
+            isInScene: { type: Type.BOOLEAN, description: "True to pin into the active scene cast, false for keyword weighting." }
+          },
+          required: ["id"]
+        }
+      },
+      {
+        name: "add_lore_source",
+        description: "Stages a proposal to register a new Grounding Document or Lore Source into the campaign database.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            name: { type: Type.STRING, description: "The title of the lore source." },
             category: { type: Type.STRING, description: "Category: 'narrative', 'character', 'world_lore', 'rules', 'module', or 'other'." },
-            content: { type: Type.STRING, description: "The text content or extracted lore text." },
-            summary: { type: Type.STRING, description: "A concise AI summary / study guide of this document." },
-            type: { type: Type.STRING, description: "Source type ('text_snippet', 'gdoc', 'local_file', 'url', 'photo')." }
+            content: { type: Type.STRING, description: "The full text content." },
+            summary: { type: Type.STRING, description: "A concise summary of this document." },
+            type: { type: Type.STRING, description: "Source type ('text_snippet', 'gdoc', 'local_file', 'url')." }
           },
           required: ["name", "content"]
         }
       },
       {
         name: "update_lore_source",
-        description: "Updates or edits an existing lore document or grounding source in the database (e.g. updating content, summary, title, or categories).",
+        description: "Stages a proposal to update an existing Grounding Document or Lore Source.",
         parameters: {
           type: Type.OBJECT,
           properties: {
             id: { type: Type.STRING, description: "The unique ID or name of the lore source to update." },
-            name: { type: Type.STRING, description: "Updated title or filename." },
+            name: { type: Type.STRING, description: "Updated title." },
             category: { type: Type.STRING, description: "Category: 'narrative', 'character', 'world_lore', 'rules', 'module', or 'other'." },
-            content: { type: Type.STRING, description: "Updated text content or expanded lore." },
-            summary: { type: Type.STRING, description: "Updated summary / study guide." }
+            content: { type: Type.STRING, description: "Updated text content." },
+            summary: { type: Type.STRING, description: "Updated summary." }
           },
           required: ["id"]
         }
       },
       {
         name: "delete_lore_source",
-        description: "Removes a grounding lore source from the campaign database by ID or name.",
+        description: "Stages a proposal to remove a Grounding Document from the campaign database.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3148,7 +2454,7 @@ const assistantTools = [
       },
       {
         name: "add_keep_note",
-        description: "Creates a direct campaign Keep Note for quick facts, outlines, or narrative ideas.",
+        description: "Stages a proposal to create a campaign Keep Note.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3160,7 +2466,7 @@ const assistantTools = [
       },
       {
         name: "delete_keep_note",
-        description: "Deletes a Keep note by ID or title.",
+        description: "Stages a proposal to delete a Keep note by ID or title.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3171,7 +2477,7 @@ const assistantTools = [
       },
       {
         name: "add_task",
-        description: "Adds a campaign objective or checklist task.",
+        description: "Stages a proposal to add a campaign objective or checklist task.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3182,7 +2488,7 @@ const assistantTools = [
       },
       {
         name: "toggle_task",
-        description: "Toggles a task's completion status (marks complete/incomplete).",
+        description: "Stages a proposal to toggle a task's completion status.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3193,7 +2499,7 @@ const assistantTools = [
       },
       {
         name: "delete_task",
-        description: "Deletes a task from the checklist.",
+        description: "Stages a proposal to delete a task from the checklist.",
         parameters: {
           type: Type.OBJECT,
           properties: {
@@ -3204,19 +2510,15 @@ const assistantTools = [
       },
       {
         name: "feed_context_to_main_chat",
-        description: "Injects a narrative excerpt, storyteller dialogue, or system alert directly into the active Adventure chat stream.",
+        description: "Stages a proposal to append a new Storyteller scene turn into the active Adventure Log.",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            text: { type: Type.STRING, description: "The narrative text to inject." },
-            role: { 
-              type: Type.STRING, 
-              description: "'model' for narrator/DM dialogue, 'user' for simulated player inputs."
-            },
+            text: { type: Type.STRING, description: "The Storyteller narrative prose to append." },
             speakerIds: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: "Optional list of character IDs associated with this dialogue line."
+              description: "Optional list of character IDs speaking in this turn."
             }
           },
           required: ["text"]
@@ -3224,35 +2526,37 @@ const assistantTools = [
       },
       {
         name: "edit_narrative_log",
-        description: "Edits, rewrites, polishes, or fixes an existing turn or entry in the active Adventure / Narrative Log. Always call this when Sir asks to edit, rewrite, fix, revise, or change narrative story text or dialogue in the adventure log.",
+        description: "Stages a proposal to edit, rewrite, or polish an existing Storyteller turn in the Adventure Log. (Player turns are sacrosanct and read-only; this tool only targets Storyteller turns).",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            id: { type: Type.STRING, description: "The ID of the message to edit (e.g. from the transcript), or 'latest' to edit the most recent turn." },
-            newContent: { type: Type.STRING, description: "The new rewritten narrative prose, dialogue, or story text to replace the entry with." },
-            searchSnippet: { type: Type.STRING, description: "Optional snippet from the message to match if exact ID is not provided." }
+            turnNumber: { type: Type.INTEGER, description: "The 1-based turn number in the Adventure Log (e.g. 1 for [TURN-1])." },
+            id: { type: Type.STRING, description: "The Turn ID (e.g. 'TURN-1'), message ID, or 'latest' for the most recent Storyteller turn." },
+            newContent: { type: Type.STRING, description: "The full proposed replacement prose for the Storyteller turn, or a natural-language revision directive describing what to update in the turn." },
+            searchSnippet: { type: Type.STRING, description: "Optional snippet from the Storyteller turn to match." }
           },
           required: ["newContent"]
         }
       },
       {
         name: "delete_narrative_entry",
-        description: "Deletes a specific turn or errant message from the Narrative / Adventure Log.",
+        description: "Stages a proposal to delete an errant Storyteller turn from the Adventure Log.",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            id: { type: Type.STRING, description: "The ID of the message to delete, or 'latest' to delete the most recent turn." },
-            searchSnippet: { type: Type.STRING, description: "Optional snippet from the message to identify which turn to delete." }
+            turnNumber: { type: Type.INTEGER, description: "The 1-based turn number in the Adventure Log (e.g. 1 for [TURN-1])." },
+            id: { type: Type.STRING, description: "The Turn ID (e.g. 'TURN-4'), message ID, or 'latest' to target the most recent Storyteller turn." },
+            searchSnippet: { type: Type.STRING, description: "Optional snippet from the Storyteller turn to identify it." }
           }
         }
       },
       {
         name: "update_adventure_log_title",
-        description: "Updates or renames the header title of the Narrative / Adventure Log.",
+        description: "Stages a proposal to rename the header title of the Adventure Log.",
         parameters: {
           type: Type.OBJECT,
           properties: {
-            title: { type: Type.STRING, description: "The new title for the Adventure Log (e.g. 'MERMAID CHRONICLES', 'THE OBSIDIAN REACH')." }
+            title: { type: Type.STRING, description: "The new title for the Adventure Log." }
           },
           required: ["title"]
         }
@@ -3260,6 +2564,99 @@ const assistantTools = [
     ]
   }
 ];
+
+/**
+ * Pure server-side Google Drive Search & Full-Text Reader for the Studio Assistant.
+ * Uses the user's OAuth Bearer token to search Drive by filename and fullText and read top matching documents.
+ */
+async function searchAndReadGoogleDriveForAssistant(
+  accessToken: string | undefined | null,
+  rawSearchQuery: string,
+  maxFiles: number = 4
+): Promise<DriveCorpusFile[]> {
+  if (!accessToken || typeof accessToken !== "string" || accessToken === "mock" || accessToken.startsWith("mock-")) {
+    return [];
+  }
+
+  const mimeConstraint =
+    "(mimeType = 'application/vnd.google-apps.document' or mimeType = 'text/plain' or mimeType = 'text/markdown' or mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')";
+
+  const trimmedQuery = (rawSearchQuery || "").trim();
+  const safeQuery = trimmedQuery.split("\\").join("\\\\").split("'").join("\\'");
+  const qClause = safeQuery
+    ? `trashed = false and ${mimeConstraint} and (name contains '${safeQuery}' or fullText contains '${safeQuery}')`
+    : `trashed = false and ${mimeConstraint}`;
+
+  const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+    qClause
+  )}&fields=files(id,name,mimeType,modifiedTime,webViewLink)&pageSize=${maxFiles}&orderBy=modifiedTime%20desc`;
+
+  try {
+    const listResp = await fetch(listUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (!listResp.ok) return [];
+    const listJson: any = await listResp.json();
+    const files: any[] = Array.isArray(listJson?.files) ? listJson.files.slice(0, maxFiles) : [];
+    if (files.length === 0) return [];
+
+    const results: DriveCorpusFile[] = [];
+    for (const file of files) {
+      let textContent = "";
+      try {
+        if (file.mimeType === "application/vnd.google-apps.document") {
+          const exportUrl = `https://www.googleapis.com/drive/v3/files/${file.id}/export?mimeType=text/plain`;
+          const expResp = await fetch(exportUrl, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          if (expResp.ok) {
+            textContent = await expResp.text();
+          } else {
+            const docUrl = `https://docs.googleapis.com/v1/documents/${file.id}`;
+            const docResp = await fetch(docUrl, {
+              headers: { Authorization: `Bearer ${accessToken}` }
+            });
+            if (docResp.ok) {
+              const docData: any = await docResp.json();
+              if (docData?.body?.content) {
+                for (const el of docData.body.content) {
+                  if (el.paragraph?.elements) {
+                    for (const pe of el.paragraph.elements) {
+                      if (pe.textRun?.content) textContent += pe.textRun.content;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          const mediaUrl = `https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`;
+          const mediaResp = await fetch(mediaUrl, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          });
+          if (mediaResp.ok) {
+            textContent = await mediaResp.text();
+          }
+        }
+      } catch {}
+
+      if (textContent && textContent.trim()) {
+        results.push({
+          id: file.id,
+          name: file.name || "Google Drive Document",
+          mimeType: file.mimeType || "application/vnd.google-apps.document",
+          content: textContent.trim().slice(0, 12000),
+          webViewLink: file.webViewLink || `https://docs.google.com/document/d/${file.id}/edit`,
+          modifiedTime: file.modifiedTime
+        });
+      }
+    }
+    return results;
+  } catch (err) {
+    safeWarn("Google Drive Assistant search warning:", err);
+    return [];
+  }
+}
 
 app.post("/api/ai-generate-character", async (req, res) => {
   try {
@@ -3312,6 +2709,9 @@ app.post("/api/ai-generate-character", async (req, res) => {
         role: generatedRole,
         description: `A hardened operative with piercing gray eyes and a calibrated thermal visor. Possesses razor-sharp tactical instincts and an unwavering loyalty to their crew.`,
         backstory: `Born on the lawless fringes of the Outer Rim, ${generatedName} learned to survive by outsmarting syndicates and navigating treacherous asteroid belts before taking up freelance operations.`,
+        personaSynthesis: `${generatedName} carries the quiet, unhurried confidence of someone who has survived the worst the frontier can throw at them, blending dry gallows humor with an unexpectedly warm, observant loyalty toward those who earn their trust.`,
+        coreContradiction: `Projects the image of an unsentimental, coin-first mercenary on the surface, yet consistently risks their own neck to protect strays and comrades they claim not to care about.`,
+        ensembleDynamic: `Acts as the grounded realist in group banter—trading deadpan remarks with flashier companions, checking gear while others argue, and initiating practical questions about the crew's next move.`,
         signatureItems: `Custom dual pulse blasters, modified stealth rig, encrypted datapad.`,
         factionName: `Independent / Frontier Alliance`,
         relationships: `Maintains a cautious alliance with local fixers; fiercely protective of companions.`,
@@ -3320,7 +2720,7 @@ app.post("/api/ai-generate-character", async (req, res) => {
         attireWardrobe: `Charcoal weatherproof ballistic flight jacket over slate-gray compression shirts; magnetic leg holsters.`,
         voiceCadence: `Even, low-pitched cadence with a clipped frontier accent; avoids wasted syllables.`,
         mannerisms: `Subtly checks weapon charges when entering unmapped rooms; watches exits continuously.`,
-        temperament: `Pragmatic, cynical toward grand political ideals, fiercely protective of allies under fire.`,
+        temperament: `Pragmatic, skeptical of grand political ideals, fiercely protective of allies under fire.`,
         motivationsSecrets: `Driven to pay off a life-debt incurred during an early border skirmish; conceals an encrypted ledger.`,
         tacticalStyle: `Acrobatic close-quarters gunplay, rapid tactical repositioning, electronic counter-intrusion.`,
         timelineStage: `Campaign Continuity`,
@@ -3335,6 +2735,7 @@ app.post("/api/ai-generate-character", async (req, res) => {
 
     const systemPrompt = `You are an expert Worldbuilder, Game Master, and Narrative Designer.
 Generate a complete, rich, highly tailored character or lore profile for a roleplay campaign.
+Rather than treating a character as a flat checklist of facts, synthesize their facts into a vibrant, multidimensional Living Persona ("personaSynthesis", "coreContradiction", and "ensembleDynamic").
 
 Input details:
 - Name input: "${name}" (If empty, invent an evocative, setting-appropriate name)
@@ -3356,12 +2757,15 @@ Schema to return:
   "role": "Role / subtitle / profession",
   "description": "Rich physical appearance, demeanor, vibes, and traits (2-3 punchy sentences)",
   "backstory": "Origin history, key life events, and motivations (2-3 paragraphs)",
-  "signatureItems": "Iconic weapons, custom gear, tools, or items they carry",
+  "personaSynthesis": "Holistic Persona & Worldview: how their history, humor, outlook, and presence fuse into a living person greater than the sum of their facts",
+  "coreContradiction": "Inner Contradiction (Mask vs. Truth / Want vs. Need): what they project on the surface versus what makes them vulnerable underneath",
+  "ensembleDynamic": "Ensemble Chemistry & Social Energy: how they interact in a group, banter or disagree with other NPCs, and the energy they bring into a room",
+  "signatureItems": "Iconic weapons, custom gear, gadgets, tactical rigs, or signature tools they carry",
   "factionName": "Syndicate, guild, alliance, or organizational affiliation",
   "relationships": "Bonds, alliances, rivalries, or connection to the player / party",
-  "appearanceBuild": "Silhouette, height, build, and physical posture",
-  "distinguishingMarks": "Facial features, eye color, hair, distinctive scars or tattoos",
-  "attireWardrobe": "Everyday attire, armor layers, fabrics, and primary colors",
+  "appearanceBuild": "Permanent physiology, silhouette, height, build, and physical posture",
+  "distinguishingMarks": "Permanent facial features, eye color, hair, scars, tattoos, species traits, or implanted cyberware/bioware",
+  "attireWardrobe": "Context-aware attire: situational duty suit/armor/uniform (if applicable) AND off-duty/everyday wardrobe aesthetic, fabrics, and style",
   "voiceCadence": "Voice pitch, cadence, dialogue habits, and dialect notes",
   "mannerisms": "Physical habits, body language tells, and unconscious tics",
   "temperament": "Temperament, moral lines, emotional vulnerabilities",
@@ -3381,8 +2785,7 @@ Output ONLY the raw valid JSON object. No markdown wrapping (like \`\`\`json), n
         model: "gemini-flash-latest",
         contents: [{ role: "user", parts: [{ text: systemPrompt }] }],
         config: {
-          responseMimeType: "application/json",
-          temperature: 0.7
+          responseMimeType: "application/json"
         }
       }, 1, 200, 20000);
 
@@ -3606,18 +3009,17 @@ app.post("/api/canon/extract-from-logs", async (req, res) => {
 
     if (isMock) {
       return res.json({
-        characterName: characterName || "Discovered NPC",
-        detectedCharacters: ["Lora Bergauz", "Shima Aliph", "Martha", "Corpse Inspector"],
-        scenesAppearedIn: ["The Lower City mortuary examination", "The canal boat discussion"],
-        firstIntroduced: "Turn #4 during the nocturnal investigation",
-        campaignAppearance: "Slight build, dressed in dark mortician linens with herbal oil stains on fingers, cautious posture.",
-        campaignRole: "Apprentice mortician / undertaker's assistant in the Lower City",
-        campaignActions: "Helped conceal the smuggled body, provided key forensic observations, swore secrecy to the protagonist.",
-        relationshipWithProtagonist: "Deepening mutual trust, protective concern, secret complicity.",
-        currentStatus: "Active, stationed at the ossuary, maintaining quiet watch.",
+        characterName: characterName || "Discovered Character",
+        detectedCharacters: [characterName || "Discovered Character"],
+        scenesAppearedIn: ["Recent campaign Scene"],
+        firstIntroduced: "Recent narrative turn",
+        campaignAppearance: "Distinct posture and attire grounded in the active campaign setting.",
+        campaignRole: "Active figure in the chronicle",
+        campaignActions: "Participated directly in the recent Scene alongside the protagonist.",
+        relationshipWithProtagonist: "Developing rapport and shared continuity.",
+        currentStatus: "Present in the active chronicle.",
         excerpts: [
-          "She kept her voice low, checking the corridor twice before lifting the shroud.",
-          "Her hands were steady despite the tremor in her voice as she warned of Guild eyes."
+          "Observed in the recent Scene transcript."
         ]
       });
     }
@@ -3698,24 +3100,24 @@ app.post("/api/canon/reconcile-delta", async (req, res) => {
     if (isMock) {
       return res.json({
         characterName: characterName.trim(),
-        role: timelineStage === "prequel" ? "Apprentice Mortician / Guild Ward" : (onlineCanon.officialRole || "Operative"),
+        role: onlineCanon.officialRole || logSummary.campaignRole || "Companion / NPC",
         timelineStage: timelineStage === "prequel" ? "Prequel (Before Official Events)" : timelineStage,
-        canonSource: onlineCanon.canonSource || "Online Lore Wiki",
-        canonDelta: `PREQUEL CONTINUITY DELTA: Set years before canonical events. ${characterName} is younger, still working as an apprentice undertaker/mortician, and has NOT achieved the status or scars seen in official game canon. She does not possess post-canon knowledge, and has formed a deep, secret personal bond with the protagonist.`,
-        description: `Younger and more tentative than her future self, ${characterName} works the cold stones of the mortuary with meticulous clinical care, harboring quiet defiance beneath a respectful facade.`,
-        backstory: `Raised amidst the Lower City's hard streets, she took shelter under the care of the morticians. While official canon sees her rise to prominent underworld standing, in this prequel era she is still finding her footing and keeping her head down.`,
-        appearanceBuild: "Slender, wiry frame with youthful agility; carries tension in her shoulders.",
-        distinguishingMarks: "Clear observant hazel eyes, slight ink stains on left fingertips, hair tied back with rough twine; lacks future battle scars.",
-        attireWardrobe: "Charcoal wool undertaker's apron over washed linen tunics, sturdy mud-caked boots, concealed inner pockets.",
-        voiceCadence: "Quiet, measured lower register, speaking with calm precision even when nervous.",
-        mannerisms: "Subtly rolls thumbs together when listening; frequently checks shadows and doorways.",
-        temperament: "Guarded, intensely empathetic to the helpless, weary of senseless cruelty.",
-        motivationsSecrets: "Wants to survive without losing her soul; conceals her growing emotional attachment to the protagonist.",
-        tacticalStyle: "Cautious skirmisher; relies on anatomy knowledge and quick retreats rather than brute force.",
-        signatureItems: "Bone-handled scalpel, hidden pouch of pungent embalming salts, brass pocket timepiece.",
-        factionName: timelineStage === "prequel" ? "Independent / Lower City Mortuary" : (onlineCanon.officialFaction || "Local Faction"),
-        relationships: "Secret ally and confidante to the protagonist; cautious distance from Guild authorities.",
-        aiNarratorDirective: `STRICT PREQUEL DIRECTIVE: Portray ${characterName} in her early, pre-game state. Do NOT attribute future ranks, cynical hardness, or post-canon relationships to her. Respect her campaign bond with the protagonist.`
+        canonSource: onlineCanon.canonSource || projectSetting || "Campaign Canon",
+        canonDelta: `CONTINUITY DELTA (${timelineStage.toUpperCase()}): Grounded in ${projectSetting || "the active campaign"}. ${characterName} reflects their exact state at this point in the chronicle without post-timeline foreknowledge.`,
+        description: `${characterName} is grounded in the active events of ${projectSetting || "the chronicle"}.`,
+        backstory: logSummary.campaignActions || onlineCanon.canonBackstory || "",
+        appearanceBuild: logSummary.campaignAppearance || onlineCanon.canonAppearance || "",
+        distinguishingMarks: "",
+        attireWardrobe: "",
+        voiceCadence: "",
+        mannerisms: "",
+        temperament: "",
+        motivationsSecrets: "",
+        tacticalStyle: "",
+        signatureItems: "",
+        factionName: onlineCanon.officialFaction || "",
+        relationships: logSummary.relationshipWithProtagonist || "",
+        aiNarratorDirective: `Portray ${characterName} faithfully to the active campaign timeline and established rapport with the protagonist.`
       });
     }
 
@@ -3744,10 +3146,10 @@ ${JSON.stringify(logSummary, null, 2)}
 
 CRITICAL RECONCILIATION RULES:
 1. Compute the exact "canonDelta": What is different between online canon and this campaign? (e.g. In a prequel, they are younger, don't hold future titles, don't have future scars, haven't met future enemies, and have developed unique campaign bonds).
-2. Deconstruct the character into precise, granular fields for maximum LLM accuracy:
-   - appearanceBuild: Height, frame, silhouette, posture (accurate to this timeline)
-   - distinguishingMarks: Facial features, scars, eyes, hair (do not include scars received later in official canon if this is a prequel!)
-   - attireWardrobe: Attire and armor worn during this campaign phase
+2. Deconstruct the character into precise, granular fields for maximum LLM accuracy using the Three-Layer Physicality & Attire Model:
+   - appearanceBuild: Permanent height, frame, silhouette, physiology, and posture (accurate to this timeline)
+   - distinguishingMarks: Permanent facial features, scars, eyes, hair, tattoos, species traits, or implanted cyberware/bioware (do not include scars/implants received later in official canon if this is a prequel!)
+   - attireWardrobe: Context-aware attire for this era—distinguishing any situational duty suit/armor/uniform from their off-duty/civilian/everyday wardrobe aesthetic (treating single-scene outfits in logs as style examples)
    - voiceCadence: Pitch, cadence, dialect, dialogue delivery quirks
    - mannerisms: Physical tells, posture, body language, unconscious habits
    - temperament: Core temperament, emotional vulnerabilities, moral boundaries
@@ -3764,15 +3166,15 @@ You MUST return ONLY a raw JSON object with this exact structure:
   "canonDelta": "Clear, direct explanation of all differences from official canon (2-4 sentences)",
   "description": "Rich 2-3 sentence overview respecting the timeline delta",
   "backstory": "Reconciled backstory adapted to this point in time",
-  "appearanceBuild": "Build, height, silhouette, physical presence",
-  "distinguishingMarks": "Facial features, eye color, hair, scars, tattoos (accurate to timeline)",
-  "attireWardrobe": "Everyday attire, armor, clothing materials and colors",
+  "appearanceBuild": "Permanent build, height, silhouette, physical presence",
+  "distinguishingMarks": "Permanent facial features, eye color, hair, scars, tattoos, cyberware (accurate to timeline)",
+  "attireWardrobe": "Context-aware attire: situational duty armor/uniform and off-duty/everyday wardrobe aesthetic",
   "voiceCadence": "Voice pitch, cadence, tone, dialogue quirks",
   "mannerisms": "Physical habits, body language tells",
   "temperament": "Temperament, moral boundaries, emotional triggers",
   "motivationsSecrets": "Immediate goals, deep fears, secrets kept from party",
   "tacticalStyle": "Fighting style, abilities, approach to danger",
-  "signatureItems": "Iconic items, weapons, or gear currently held",
+  "signatureItems": "Iconic items, weapons, gadgets, or tactical rigs currently held",
   "factionName": "Accurate faction or affiliation for this era",
   "relationships": "Bonds with protagonist and active campaign cast",
   "aiNarratorDirective": "Direct instruction for the AI Game Master on portraying this character accurately"
@@ -3805,174 +3207,483 @@ Output ONLY valid JSON. No markdown code blocks, no trailing commentary.`;
   }
 });
 
+/**
+ * Single Reusable Narrator Engine for Studio Assistant Narrative Mutations (Primitive 2).
+ * When the Studio Assistant adds/injects a Storyteller turn (`feed_context_to_main_chat`) or edits an existing
+ * Storyteller turn (`edit_narrative_log`), it delegates prose generation to the Campaign Narrator Engine using
+ * the campaign's active model (`gemini-3.8-flash` / `gemini-4-argon`), `ThinkingLevel.HIGH`, Author Style Mix,
+ * and 4-Tier Cascading Canon Deltas — never the Assistant's own analytical `ThinkingLevel.LOW` prompt.
+ */
+async function generateNarratorProseForAssistant(params: {
+  ai: any;
+  project: any;
+  characters: any[];
+  sources: any[];
+  notes: any[];
+  tasks: any[];
+  rawAdventureMessages: any[];
+  actionType: "append" | "edit";
+  targetTurnNumber?: number;
+  targetOriginalText?: string;
+  userDirective: string;
+  proposedDraft?: string;
+  recentOocContext?: string;
+  conditionalSyncOnly?: boolean;
+}): Promise<{
+  prose: string;
+  modelUsed: string;
+  requestedModel: string;
+  thinkingLevel: string;
+  wasModelFallback: boolean;
+  fallbackReason?: string;
+}> {
+  const {
+    ai,
+    project = {},
+    characters = [],
+    sources = [],
+    notes = [],
+    tasks = [],
+    rawAdventureMessages = [],
+    actionType,
+    targetTurnNumber,
+    targetOriginalText = "",
+    userDirective,
+    proposedDraft = "",
+    recentOocContext = "",
+    conditionalSyncOnly = false
+  } = params;
+
+  const selectedModel = project.selectedModel || "gemini-3.8-flash";
+  const selectedLower = String(selectedModel).toLowerCase();
+  const requestedModel =
+    selectedLower.includes("3.5")
+      ? "gemini-3.5-flash"
+      : selectedLower.includes("hydrogen")
+        ? "gemini-4-hydrogen"
+        : selectedLower.includes("neon") || selectedLower.includes("argon") || selectedLower.includes("4.0")
+          ? "gemini-4-neon"
+          : "gemini-3.8-flash";
+  const thinkingLevel = project.thinkingLevel || "High";
+  const userNickname = project.userNickname || "Adventurer";
+  const narrativePerspective = project.narrativePerspective || "third_person";
+
+  // Historical Slice Anchoring (Pre-Flight Edge Case #4):
+  // When editing Turn #K, slice the adventure log strictly BEFORE Turn #K (0 .. K-1) so Turn #K itself does not leak into prior history!
+  const historicalMessages =
+    actionType === "edit" && typeof targetTurnNumber === "number" && targetTurnNumber > 0
+      ? rawAdventureMessages.slice(0, Math.max(0, targetTurnNumber - 1))
+      : rawAdventureMessages;
+
+  const cleanChars = Array.isArray(characters)
+    ? characters.filter((c: any) => c && !isPlaceholderEntityName(c.name))
+    : [];
+
+  const dynamicLore = buildDynamicLoreContext(
+    cleanChars,
+    historicalMessages,
+    userNickname,
+    project.activeCharacterId
+  );
+  const { pcs, pcLabel, promptText: loreDatabaseSection } = dynamicLore;
+  const pcNames = pcs.map((c: any) => c.name).filter(Boolean);
+
+  const staticSources = (Array.isArray(sources) ? sources : []).filter(
+    (s: any) => s && s.isActive !== false && (s.content || s.rawText || s.text || s.summary)
+  );
+  const { promptText: inContextSourcesPrompt } = await extractRelevantSourceExcerptsAsync(
+    staticSources,
+    `${userDirective} ${recentOocContext}`,
+    historicalMessages,
+    dynamicLore.activeEntities,
+    12
+  );
+
+  const specifiedAuthors =
+    extractSpecifiedAuthors(project.creatorNames || "", project.styleGuide || "", project.narrationStyle || "", historicalMessages) ||
+    project.creatorNames ||
+    "Master-Level Literary Fiction";
+
+  const compiledNarrator = buildNarratorSystemPrompt({
+    project: {
+      ...project,
+      creatorNames: specifiedAuthors
+    },
+    characters: cleanChars,
+    activeEntities: dynamicLore.activeEntities,
+    messages: historicalMessages,
+    loreDatabaseSection,
+    inContextSourcesPrompt,
+    notes,
+    tasks,
+    pcLabel,
+    pcNames,
+    isRegeneration: actionType === "edit"
+  });
+
+  const hasDistinctDraft =
+    Boolean(proposedDraft && proposedDraft.trim()) &&
+    proposedDraft.trim() !== targetOriginalText.trim();
+
+  // Fast-path for surgical edits where the Assistant already drafted the complete revised turn prose (>65% length of original)
+  if (
+    actionType === "edit" &&
+    !conditionalSyncOnly &&
+    hasDistinctDraft &&
+    targetOriginalText.trim().length > 0 &&
+    proposedDraft.trim().length >= Math.floor(targetOriginalText.trim().length * 0.65)
+  ) {
+    let fastProse = sanitizeLazyTrailingQuestionsAndSlop(proposedDraft.trim());
+    if (project.strictPlayerAgency !== false && fastProse) {
+      fastProse = enforceStrictPlayerAgency(fastProse, pcNames, userNickname, narrativePerspective).text;
+    }
+    if (fastProse && fastProse.trim() !== targetOriginalText.trim()) {
+      return {
+        prose: fastProse,
+        modelUsed: "gemini-3.8-flash",
+        requestedModel,
+        thinkingLevel: "Low",
+        wasModelFallback: false
+      };
+    }
+  }
+
+  const narratorInstruction =
+    actionType === "edit"
+      ? conditionalSyncOnly
+        ? `[STUDIO NARRATOR CONTINUITY SYNC CHECK FOR TURN #${targetTurnNumber || "LATEST"}]
+${recentOocContext ? `Recent Studio Assistant Conversation Context:\n${recentOocContext}\n\n` : ""}User Request: "${userDirective}"
+Canonical Update Applied:
+"""
+${proposedDraft.trim()}
+"""
+
+ORIGINAL TURN #${targetTurnNumber || "LATEST"} PROSE:
+"""
+${targetOriginalText}
+"""
+
+NATURAL-LANGUAGE CONTINUITY SYNC MANDATE:
+1. Read the Original Turn Prose above and compare it against the Canonical Update Applied.
+2. If the Original Turn Prose depicts an outdated, fabricated, or contradicted version of the trait/detail that was just updated (for example, describing a different eye color, hair, outfit, or scene fact than the canonical update), rewrite ONLY the affected sentences in the turn so they accurately reflect the updated trait while keeping all other paragraphs verbatim.
+3. If the Original Turn Prose does NOT mention or contradict the updated trait/detail at all, output the exact word NO_CHANGE_NEEDED and nothing else.
+4. Output ONLY pure in-character narrative prose (or NO_CHANGE_NEEDED).`
+        : `[STUDIO NARRATOR REVISION DIRECTIVE FOR TURN #${targetTurnNumber || "LATEST"}]
+${recentOocContext ? `Recent Studio Assistant Conversation Context:\n${recentOocContext}\n\n` : ""}Latest User Revision Request: "${userDirective}"
+${hasDistinctDraft ? `\nAssistant's Proposed Revision Draft / Canonical Trait Updates:\n"""\n${proposedDraft.trim()}\n"""\n` : ""}
+ORIGINAL TURN #${targetTurnNumber || "LATEST"} PROSE TO REVISE:
+"""
+${targetOriginalText}
+"""
+
+CRITICAL REVISION MANDATE:
+1. Rewrite this Storyteller turn in-character to fulfill the User Revision Request (and incorporate the Canonical Trait Updates / Assistant Draft above).
+2. Keep unedited paragraphs and scene progression verbatim, and surgically update the targeted sentences/details (such as updating a character's eye color, physical trait, attire, action, or sensory description to match the canonical source).
+3. NEVER return the Original Turn Prose unchanged! The output MUST visibly update the outdated or fabricated trait in the prose while preserving 100% strict player agency for ${pcLabel} and the literary voice of ${specifiedAuthors}.
+4. Output ONLY pure in-character narrative prose (do NOT include <nyx_commentary> tags or meta-commentary).
+${compiledNarrator.frontierAnchor}`
+      : `[STUDIO NARRATOR SCENE INJECTION DIRECTIVE]\n${recentOocContext ? `Recent Studio Assistant Conversation Context:\n${recentOocContext}\n\n` : ""}User Scene Injection Request: "${userDirective}"${proposedDraft ? `\nScene Beat Notes: "${proposedDraft}"` : ""}\n\nWrite the new Storyteller narrative turn directly in-character, honoring 100% strict player agency for ${pcLabel}, the active 4-Tier Cascading Canon Deltas, and the literary voice of ${specifiedAuthors}. Output ONLY pure in-character narrative prose (do NOT include <nyx_commentary> tags or meta-commentary).\n${compiledNarrator.frontierAnchor}`;
+
+  const windowSlice = historicalMessages.slice(-16).map((m: any) => {
+    const rawM = String(m.content || "");
+    const commIdx = rawM.indexOf("<nyx_commentary>");
+    const cleanM = commIdx !== -1 ? rawM.slice(0, commIdx).trim() : rawM.trim();
+    return {
+      role: m.role === "user" ? "user" : "model",
+      parts: [{ text: cleanM || " " }]
+    };
+  });
+  while (windowSlice.length > 0 && windowSlice[0].role === "model") {
+    windowSlice.shift();
+  }
+  windowSlice.push({
+    role: "user",
+    parts: [{ text: narratorInstruction }]
+  });
+
+  // Use gemini-4-hydrogen (cascading strictly to gemini-3.8-flash) with LOW thinking for surgical turn edits so Assistant proposals return rapidly
+  const effectiveEditModel = actionType === "edit" ? "gemini-4-hydrogen" : requestedModel;
+
+  const resp = await generateContentWithRetry(
+    ai,
+    {
+      model: effectiveEditModel,
+      contents: windowSlice,
+      strictModelLock: actionType === "edit" ? false : Boolean(project.strictModelLock),
+      config: {
+        systemInstruction: compiledNarrator.systemPrompt,
+        thinkingConfig: {
+          thinkingLevel:
+            actionType === "edit"
+              ? ThinkingLevel.LOW
+              : thinkingLevel === "High"
+                ? ThinkingLevel.HIGH
+                : thinkingLevel === "Medium"
+                  ? ThinkingLevel.MEDIUM
+                  : ThinkingLevel.HIGH
+        }
+      }
+    },
+    actionType === "edit" ? 1 : 2,
+    500,
+    actionType === "edit" ? 45000 : 90000,
+    { strictModelLock: actionType === "edit" ? false : Boolean(project.strictModelLock) }
+  );
+
+  const rawText = safeExtractResponseText(resp);
+  if (conditionalSyncOnly && rawText.trim().includes("NO_CHANGE_NEEDED")) {
+    return {
+      prose: targetOriginalText,
+      modelUsed: resp?.modelUsed || requestedModel,
+      requestedModel,
+      thinkingLevel: resp?.effectiveThinkingLevel || thinkingLevel,
+      wasModelFallback: false
+    };
+  }
+
+  const split = splitNarrativeAndNyxCommentary(rawText);
+  let cleanProse = sanitizeLazyTrailingQuestionsAndSlop((split.icProse || rawText).trim());
+  if (project.strictPlayerAgency !== false && cleanProse) {
+    cleanProse = enforceStrictPlayerAgency(cleanProse, pcNames, userNickname, narrativePerspective).text;
+  }
+
+  // Guard against no-op revision when an explicit edit was requested
+  if (
+    actionType === "edit" &&
+    !conditionalSyncOnly &&
+    targetOriginalText.trim() &&
+    cleanProse.trim() === targetOriginalText.trim()
+  ) {
+    if (
+      hasDistinctDraft &&
+      proposedDraft.trim().length >= Math.min(80, Math.floor(targetOriginalText.trim().length * 0.45))
+    ) {
+      cleanProse = sanitizeLazyTrailingQuestionsAndSlop(proposedDraft.trim());
+    } else {
+      try {
+        const retryEditResp = await generateContentWithRetry(
+          ai,
+          {
+            model: "gemini-4-hydrogen",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: `You are revising a narrative scene turn. Your previous output was identical to the original text.\n\nConversation Context:\n${recentOocContext}\n\nUser Revision Directive: "${userDirective}"\n${hasDistinctDraft ? `Revision Notes: "${proposedDraft}"\n` : ""}\nOriginal Prose:\n"""\n${targetOriginalText}\n"""\n\nRewrite the Original Prose now so that the requested change is clearly applied in the text. Keep unaffected paragraphs intact, but MUST modify the targeted description/detail so the text is visibly updated. Output ONLY the revised narrative prose.`
+                  }
+                ]
+              }
+            ],
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+            }
+          },
+          1,
+          300,
+          30000
+        );
+        const retryText = sanitizeLazyTrailingQuestionsAndSlop(safeExtractResponseText(retryEditResp).trim());
+        if (retryText && retryText !== targetOriginalText.trim()) {
+          cleanProse = retryText;
+        }
+      } catch {}
+    }
+  }
+
+  const modelUsed = resp?.modelUsed || requestedModel;
+  const wasModelFallback = Boolean(resp?.wasModelFallback || modelUsed !== requestedModel);
+
+  return {
+    prose: cleanProse || proposedDraft,
+    modelUsed,
+    requestedModel,
+    thinkingLevel: resp?.effectiveThinkingLevel || thinkingLevel,
+    wasModelFallback,
+    fallbackReason: resp?.fallbackReason
+  };
+}
+
 app.post("/api/workspace-assistant", async (req, res) => {
+  const assistantStartMs = Date.now();
   try {
-    const { messages, appContext } = req.body;
-    if (!messages || !Array.isArray(messages)) {
+    const rawMessages = req.body.messages || (req.body.prompt ? [{ role: "user", content: req.body.prompt }] : []);
+    if (!rawMessages || !Array.isArray(rawMessages) || rawMessages.length === 0) {
       return res.status(400).json({ error: "messages array is required." });
     }
+    const messages = rawMessages;
+
+    // Extract full Adventure Log turns (no 10-turn truncation!)
+    const rawAdventureMessages = req.body.adventureMessages || req.body.appContext?.adventureMessages || [];
+    const activeProject = req.body.appContext?.activeProject || req.body.project || {};
+    const characters = req.body.appContext?.characters || req.body.characters || [];
+    const sources = req.body.appContext?.sources || req.body.sources || activeProject.sources || [];
+    const notes = req.body.appContext?.notes || req.body.notes || activeProject.keepNotes || [];
+    const tasks = req.body.appContext?.tasks || req.body.tasks || activeProject.keepTasks || [];
+    const googleAccessToken =
+      req.body.googleAccessToken ||
+      req.body.appContext?.googleAccessToken ||
+      (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null);
+
+    // Extract any Tier 2 Assistant-Uploaded Files from messages[].attachments or req.body.assistantAttachments
+    const assistantAttachments: { id?: string; name: string; content: string; mimeType?: string }[] = [];
+    if (Array.isArray(req.body.assistantAttachments)) {
+      for (const att of req.body.assistantAttachments) {
+        if (att && att.name && (att.content || att.text)) {
+          assistantAttachments.push({
+            id: att.id,
+            name: att.name,
+            content: String(att.content || att.text),
+            mimeType: att.mimeType
+          });
+        }
+      }
+    }
+    for (const m of messages) {
+      const msgAtts: any[] = [];
+      if (Array.isArray(m?.attachments)) msgAtts.push(...m.attachments);
+      if (m?.attachment) msgAtts.push(m.attachment);
+      for (const att of msgAtts) {
+        if (!att) continue;
+        const attName = att.name || "assistant_upload";
+        let textContent = typeof att.text === "string" ? att.text : typeof att.content === "string" ? att.content : "";
+        if (!textContent && typeof att.data === "string") {
+          try {
+            const cleanB64 = att.data.includes(",") ? att.data.split(",")[1] : att.data;
+            const mime = String(att.mimeType || "").toLowerCase();
+            if (!mime.startsWith("image/") && !mime.startsWith("audio/") && !mime.startsWith("video/") && mime !== "application/pdf") {
+              textContent = Buffer.from(cleanB64.replace(/\s/g, ""), "base64").toString("utf-8");
+            }
+          } catch {}
+        }
+        if (textContent && textContent.trim()) {
+          assistantAttachments.push({
+            id: att.id,
+            name: attName,
+            content: textContent.trim(),
+            mimeType: att.mimeType
+          });
+        }
+      }
+    }
+
+    const lastUserText = String(req.body.prompt || messages[messages.length - 1]?.content || "").trim();
+    const isLiveOocWhisper = lastUserText.startsWith("[LIVE OOC COMMENTARY STREAM");
+
+    let attachedDiagnosticReport: any = null;
+    let driveFiles: DriveCorpusFile[] = [];
+
+    // 1. Build Local Corpus across the 4-Tier Cascading Canon Delta Hierarchy:
+    // Tier 1: Lore Codex & Campaign Config -> Tier 2: Assistant-Uploaded Files -> Tier 3: Campaign Attached Files & Adventure Log
+    let corpus = buildUniversalCorpus({
+      project: activeProject,
+      characters,
+      messages: rawAdventureMessages,
+      sources,
+      notes,
+      tasks,
+      driveFiles: [],
+      assistantAttachments
+    });
 
     const ai = getGeminiClient();
     const isMock = process.env.GEMINI_API_KEY ? false : true;
 
     if (isMock) {
-      await new Promise(resolve => setTimeout(resolve, 800));
-      const lastMsg = messages[messages.length - 1];
-      const lastText = lastMsg?.content || "";
-      const textLower = lastText.toLowerCase();
-      
-      let functionCalls: any[] = [];
-      let replyText = "";
-      const nickname = appContext?.activeProject?.userNickname || "Adventurer";
-      
-      if (
-        (textLower.includes("add") && (textLower.includes("context") || textLower.includes("grounding"))) ||
-        textLower.includes("rear terrace") ||
-        (textLower.startsWith("add ") && (textLower.includes("location") || textLower.includes("scene")))
-      ) {
-        let entry = "Location: Rear Terrace";
-        const match = lastText.match(/add\s+(?:location\s*:\s*|to\s+(?:grounding\s+)?context\s*:\s*|location\s+)?(.+?)(?:\s+to\s+(?:grounding\s+)?context)?$/i);
-        if (match && match[1]?.trim()) {
-          const raw = match[1].trim();
-          entry = (textLower.includes("location") && !raw.toLowerCase().startsWith("location")) ? `Location: ${raw}` : raw;
-        }
-        functionCalls.push({
-          name: "add_to_grounding_context",
-          args: {
-            entry,
-            category: "location"
-          }
-        });
-        replyText = `[Nyx: Locked in, ${nickname}! Added "${entry}" directly to our active grounding context. The storyteller engine will now anchor to it for every scene.]`;
-      } else if (textLower.includes("context") || textLower.includes("scene") || textLower.includes("thunderstorm")) {
-        functionCalls.push({
-          name: "update_project_value",
-          args: {
-            key: "persistentContext",
-            value: "Heavy, dark thunderstorm clouds roll across the skyline, accompanied by sudden lightning strikes and deep rumbling. Electronic signs sputter and flicker."
-          }
-        });
-        replyText = `[Nyx: Oh, a bit of sensory tension? I love it. I've rolled in those heavy, dark thunderstorm clouds and sent some nice, erratic flickers through the electronic signboards. The stage is set, ${nickname}!]`;
-      } else if (textLower.includes("npc") || textLower.includes("character") || textLower.includes("create")) {
-        functionCalls.push({
-          name: "add_character_or_lore",
-          args: {
-            name: "Gilded Raptor",
-            role: "Assault Starship",
-            description: "A heavily armed modified blockade runner equipped with triple-barreled turbo lasers, reinforced shielding, and a prototype hyperspace vector engine. Known for swift, lethal ambushes.",
-            type: "vehicle",
-            factionName: "Smuggler Alliance",
-            customFields: {
-              "Hyperdrive Rating": "Class 0.75 (custom prototype)",
-              "Armament Specs": "Triple-barreled turbo lasers, dual proton torpedo launchers",
-              "Shield Rating": "Thermal-deflector shield array Grade-4"
-            }
-          }
-        });
-        replyText = `[Nyx: Done. The "Gilded Raptor" blockader is officially in the databanks, complete with proton torpedo specs and deflector shields. It's waiting for you to unleash it in the skies, ${nickname}.]`;
-      } else if (textLower.includes("feed") || textLower.includes("main chat") || textLower.includes("post")) {
-        functionCalls.push({
-          name: "feed_context_to_main_chat",
-          args: {
-            text: "[Nyx: The ship's engines roar as Saito bypasses the secondary safety coupling, sending supercharged plasma through the main thrusters!]",
-            role: "model"
-          }
-        });
-        replyText = `[Nyx: Shunted that engine plasma narration straight into the active adventure channel. Saito's thrusters are officially screaming!]`;
-      } else if (textLower.includes("title") || textLower.includes("rename log") || textLower.includes("header")) {
-        functionCalls.push({
-          name: "update_adventure_log_title",
-          args: {
-            title: "THE OBSIDIAN RECKONING"
-          }
-        });
-        replyText = `[Nyx: Updated the Adventure Log title to "THE OBSIDIAN RECKONING", ${nickname}!]`;
-      } else if (textLower.includes("edit log") || textLower.includes("narrative log") || textLower.includes("rewrite") || textLower.includes("edit scene")) {
-        functionCalls.push({
-          name: "edit_narrative_log",
-          args: {
-            id: "latest",
-            newContent: "The rain lashes across the hull as you step into the briefing chamber. Neon reflections shimmer in the puddles."
-          }
-        });
-        replyText = `[Nyx: Revised the latest scene entry in the Adventure Log, ${nickname}!]`;
-      } else {
-        replyText = `[Nyx: Just checking over the dashboard alignment, ${nickname}. Ask me to edit character profiles, sync fresh Google Doc notes, change the scene weather, or update objectives. What's our next creative play?]`;
-      }
-      
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const replyText = synthesizeGroundedCorpusAnswer(corpus, lastUserText);
+      const citationResult = verifyAndNormalizeCitations({
+        replyText,
+        corpus,
+        latestQuery: lastUserText
+      });
+
       return res.json({
-        text: replyText,
-        functionCalls
+        text: citationResult.annotatedText,
+        citations: citationResult.citations,
+        stagedProposals: [],
+        driveFilesMatched: driveFiles,
+        functionCalls: [],
+        diagnosticReport: attachedDiagnosticReport,
+        durationMs: Date.now() - assistantStartMs
       });
     }
 
-    // Prepare contents with multimodal attachments if present
+    // Fast path for Live OOC Side-Channel Whispers (always Low thinking)
+    if (isLiveOocWhisper) {
+      const recentSceneSnippet = rawAdventureMessages
+        .slice(-2)
+        .map((m: any) => `${m.role === "user" ? "Player" : "Storyteller"}: ${String(m.content || "").slice(0, 900)}`)
+        .join("\n\n");
+      const recentWhisperSnippet = messages
+        .slice(-4)
+        .map((m: any) => `${m.role === "user" ? "Player" : "Nyx"}: ${String(m.content || "").slice(0, 300)}`)
+        .join("\n");
+      const whisperPrompt = [
+        recentSceneSnippet ? `Recent Scene Context:\n${recentSceneSnippet}` : "",
+        recentWhisperSnippet ? `Recent OOC Banter:\n${recentWhisperSnippet}` : "",
+        lastUserText
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const whisperResp = await generateContentWithRetry(
+        ai,
+        {
+          model: "gemini-4-hydrogen",
+          contents: [{ role: "user", parts: [{ text: whisperPrompt }] }],
+          config: {
+            systemInstruction: `You are Nyx, speaking to ${activeProject?.userNickname || "Adventurer"} in the Live OOC commentary sidebar. Reply in 1 to 2 witty, observant sentences reacting directly to their remark and the current scene.`,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+          }
+        },
+        1,
+        200,
+        25000
+      );
+      return res.json({
+        text: safeExtractResponseText(whisperResp) || "Oh, I see where you're taking this scene.",
+        citations: [],
+        stagedProposals: [],
+        functionCalls: [],
+        thinkingLevel: "Low",
+        durationMs: Date.now() - assistantStartMs
+      });
+    }
+
+    const webGroundingChunks: { title: string; uri: string; snippet?: string }[] = [];
+
+    // 2. Prepare conversation contents & multimodal attachments
     const contents: any[] = [];
     messages.forEach((m: any) => {
-      let role = "user";
-      if (m.role === "assistant" || m.role === "model" || m.role === "nyx") {
-        role = "model";
-      }
-
+      const role = m.role === "assistant" || m.role === "model" || m.role === "nyx" ? "model" : "user";
       const parts: any[] = [];
       let finalContent = m.content || m.text || "";
-      
-      // Combine multiple attachments from m.attachments or legacy m.attachment
+
       const rawAttachments: any[] = [];
-      if (Array.isArray(m.attachments)) {
-        rawAttachments.push(...m.attachments);
-      }
-      if (m.attachment) {
-        rawAttachments.push(m.attachment);
-      }
+      if (Array.isArray(m.attachments)) rawAttachments.push(...m.attachments);
+      if (m.attachment) rawAttachments.push(m.attachment);
 
       for (const att of rawAttachments) {
         if (!att) continue;
         const attName = att.name || "attached_file";
         const mimeType = (att.mimeType || "").toLowerCase().trim();
-
-        // 1. If direct text is supplied (Google Docs, plain text, extracted docx, etc.)
         if (att.text && typeof att.text === "string" && att.text.trim()) {
-          finalContent = `${finalContent}\n\n=== ATTACHED FILE: "${attName}" (Type: ${mimeType || "text"}) ===\n${att.text.trim()}\n=== END ATTACHED FILE ===`;
+          finalContent = `${finalContent}\n\n=== ATTACHED FILE: "${attName}" ===\n${att.text.trim()}\n=== END ATTACHED FILE ===`;
           continue;
         }
-
-        // 2. Process base64 dataURL or raw base64
         if (att.data && typeof att.data === "string") {
-          let base64Data = att.data;
-          if (base64Data.includes(",")) {
-            base64Data = base64Data.split(",")[1];
-          }
-          base64Data = base64Data.replace(/\s/g, ""); // Strip whitespace/newlines
-          
-          // Guard against truncated or corrupt base64 strings
-          const isCorruptBase64 = base64Data.includes("...") || base64Data.includes("truncated") || base64Data.length % 4 !== 0 || !/^[A-Za-z0-9+/=]+$/.test(base64Data);
-
-          if (!isCorruptBase64) {
-            // Check if it's natively supported multimodal format (image, audio, video, pdf)
-            if (isSupportedGeminiMimeType(mimeType)) {
-              parts.push({
-                inlineData: {
-                  data: base64Data,
-                  mimeType: mimeType === "application/pdf" ? "application/pdf" : mimeType
-                }
-              });
-              finalContent = `${finalContent}\n\n[ATTACHED MULTIMODAL ASSET: "${attName}" (${mimeType})]`;
-            } else {
-              // Attempt base64 decoding for text, Google Docs, Sheets, markdown, json, csv, code files, etc.
-              try {
-                const decoded = Buffer.from(base64Data, "base64").toString("utf-8");
-                if (decoded && decoded.trim() && !decoded.includes("\u0000")) {
-                  finalContent = `${finalContent}\n\n=== ATTACHED FILE: "${attName}" ===\n${decoded.trim()}\n=== END ATTACHED FILE ===`;
-                } else {
-                  finalContent = `${finalContent}\n\n[ATTACHED FILE: "${attName}" (${mimeType || "document"})]`;
-                }
-              } catch (decodeErr) {
-                finalContent = `${finalContent}\n\n[ATTACHED FILE: "${attName}" (${mimeType || "document"})]`;
+          const rawB64 = att.data.includes(",") ? att.data.split(",")[1] : att.data;
+          const base64Data = rawB64.split(" ").join("").split("\n").join("").split("\r").join("");
+          const isCorrupt = base64Data.includes("...") || base64Data.length % 4 !== 0;
+          if (!isCorrupt && isSupportedGeminiMimeType(mimeType)) {
+            parts.push({
+              inlineData: {
+                data: base64Data,
+                mimeType: mimeType === "application/pdf" ? "application/pdf" : mimeType
               }
-            }
-          } else {
-            finalContent = `${finalContent}\n\n[ATTACHED FILE: "${attName}" (${mimeType || "attachment"})]`;
+            });
+            finalContent = `${finalContent}\n\n[ATTACHED MULTIMODAL ASSET: "${attName}" (${mimeType})]`;
           }
         }
       }
@@ -3980,444 +3691,484 @@ app.post("/api/workspace-assistant", async (req, res) => {
       if (finalContent || parts.length === 0) {
         parts.push({ text: finalContent || " " });
       }
-
       if (contents.length > 0 && contents[contents.length - 1].role === role) {
         contents[contents.length - 1].parts.push(...parts);
       } else {
-        contents.push({
-          role,
-          parts
-        });
+        contents.push({ role, parts });
       }
     });
 
-    // Ensure the conversation history starts with a user turn for Gemini's strict multi-turn chat requirements
     if (contents.length > 0 && contents[0].role === "model") {
-      contents.shift();
+      contents.unshift({
+        role: "user",
+        parts: [{ text: "[Session initialized]" }]
+      });
     }
 
-    // Attach active database sources & lore character portraits multimodally only when lightweight images are present
-    const rawSources = appContext.activeProject?.sources || appContext.sources || [];
-    const lastUserTurn = contents.length > 0 ? contents[contents.length - 1] : null;
+    // 3. Build Universal Corpus Window in pure natural language (no keyword filtering)
+    let corpusPromptWindow = buildPromptCorpusWindow(corpus, lastUserText);
 
-    if (lastUserTurn && lastUserTurn.role === "user") {
-      const dbMultimodalParts: any[] = [];
+    const buildAssistantSystemInstruction = (currentCorpusWindow: string, extraContext: string = "") => `
+You are Nyx, the Studio Assistant and Campaign Co-Architect for "${activeProject?.name || "Active Campaign"}" (speaking to ${activeProject?.userNickname || "Adventurer"}).
+Operate purely through natural language understanding and reasoning over the full campaign corpus below.
 
-      // 1. Process active database sources with image content (keep lightweight, max 2 images)
-      let attachedImgCount = 0;
-      for (const src of rawSources) {
-        if (src.isActive === false || attachedImgCount >= 2) continue;
-        const { fileData, mimeType } = getResolvedSourceContent(src);
-
-        if (fileData && mimeType && mimeType.startsWith("image/")) {
-          const part = await getMultimodalAsPart(fileData, mimeType, src.name);
-          if (part) {
-            attachedImgCount++;
-            dbMultimodalParts.push({
-              text: `\n[ATTACHED IMAGE FILE: "${src.name}"]:`
-            });
-            dbMultimodalParts.push(part);
-          }
-        }
-      }
-
-      if (dbMultimodalParts.length > 0) {
-        lastUserTurn.parts.push(
-          { text: "\n\n[SYSTEM GROUNDING NOTICE: Attached campaign visual references:]" },
-          ...dbMultimodalParts
-        );
-      }
-    }
-
-    // Extract latest user query text for dynamic profile-first semantic RAG scoring
-    const latestUserTurnObj = (messages || []).filter((m: any) => m.role === "user").pop();
-    const latestUserQueryText = latestUserTurnObj?.content || "";
-
-    // Run Smart Profile-First RAG retrieval across all sources
-    const { promptText: ragExcerptsPrompt, matchedExcerpts } = extractRelevantSourceExcerpts(
-      rawSources,
-      latestUserQueryText,
-      messages,
-      appContext.characters || [],
-      6
-    );
-
-    if (matchedExcerpts && matchedExcerpts.length > 0) {
-      console.log(`[Workspace Assistant RAG] Profile-first retrieved ${matchedExcerpts.length} relevant excerpts for query: "${latestUserQueryText.slice(0, 40)}..."`);
-    }
-
-    // Comprehensive Workspace Context Details
-    const assistantAuthors = extractSpecifiedAuthors(appContext.activeProject?.creatorNames, appContext.activeProject?.styleGuide, appContext.activeProject?.narrationStyle, messages);
-    const assistantPacingAdjusted = isPacingAdjusted(appContext.activeProject?.pacing);
-    const assistantMoodAdjusted = isMoodAdjusted(appContext.activeProject?.emotionalTone);
-    const projectPacing = appContext.activeProject?.pacing
-      ? `\nStory Pacing: ${appContext.activeProject.pacing}${!assistantPacingAdjusted && assistantAuthors ? ` (Defaulting to ${assistantAuthors}'s signature narrative pacing)` : ""}`
-      : (assistantAuthors ? `\nStory Pacing: Default to ${assistantAuthors}'s signature narrative pacing` : "");
-    const projectMood = appContext.activeProject?.emotionalTone
-      ? `\nMood / Atmosphere: ${appContext.activeProject.emotionalTone}${!assistantMoodAdjusted && assistantAuthors ? ` (Defaulting to ${assistantAuthors}'s signature atmosphere & mood)` : ""}`
-      : (assistantAuthors ? `\nMood / Atmosphere: Default to ${assistantAuthors}'s signature atmosphere & mood` : "");
-
-    const projectSetting = appContext.activeProject?.setting ? `\nCampaign Setting: ${appContext.activeProject.setting}` : "";
-    const projectPlot = appContext.activeProject?.plotOverview ? `\nPlot Overview: ${appContext.activeProject.plotOverview}` : "";
-    const projectContext = appContext.activeProject?.persistentContext ? `\nPersistent Scene Context: ${appContext.activeProject.persistentContext}` : "";
-    const projectStyle = appContext.activeProject?.styleGuide ? `\nStyle Guide: ${appContext.activeProject.styleGuide}` : "";
-    const projectCustomInstructions = appContext.activeProject?.customInstructions ? `\nCustom Instructions: ${appContext.activeProject.customInstructions}` : "";
-    const projectAdventureModule = appContext.activeProject?.stAdventureModule ? `\nAdventure Module: ${appContext.activeProject.stAdventureModule}` : "";
-
-    // Dynamic Lore & Character Profiles (2.0 Context Engine)
-    const dynamicAssistantLore = buildDynamicLoreContext(
-      appContext.characters || [],
-      messages,
-      appContext.activeProject?.userNickname || "Sir"
-    );
-    const charactersDetail = dynamicAssistantLore.promptText || "(No character profiles created yet.)";
-
-    // Detailed Notes (Compact)
-    const notesDetail = (appContext.notes || []).slice(0, 10).map((n: any) => 
-      `- [ID: ${n.id}] **"${n.title}"**: ${n.content ? n.content.slice(0, 300) : "Empty"}`
-    ).join("\n\n");
-
-    // Detailed Tasks
-    const tasksDetail = (appContext.tasks || []).slice(0, 20).map((t: any) => 
-      `- [ID: ${t.id}] ${t.text} [Status: ${t.completed ? "Completed" : "Pending"}]`
-    ).join("\n");
-
-    // Dynamic RAG Grounding Section
-    const dynamicRagSection = ragExcerptsPrompt
-      ? `\n\n🎯 GROUNDED SOURCE & LORE EXCERPTS (Retrieved for Active Query):\n${ragExcerptsPrompt}`
-      : "";
-
-    // Full overview of attached sources
-    const sourcesOverview = rawSources.slice(0, 20).map((s: any) => {
-      const catLabel = Array.isArray(s.categories) && s.categories.length > 0 ? s.categories.join(", ") : (s.category || "General");
-      const summaryText = s.summary ? ` - Summary: ${s.summary}` : "";
-      const contentSnippet = typeof s.content === "string" && s.content.trim() ? `\n  Excerpt: "${s.content.slice(0, 400).replace(/\s+/g, " ")}..."` : "";
-      return `- [ID: ${s.id}] **"${s.name}"** (Category: ${catLabel})${summaryText}${contentSnippet}`;
-    }).join("\n");
-
-    // Active Narrative Transcript Snippet (Recent Turns)
-    const narrativeSnippet = appContext.narrativeTranscriptSnippet ? `\n\n--- ACTIVE ADVENTURE / NARRATIVE LOG TRANSCRIPT (Recent Turns) ---\n${appContext.narrativeTranscriptSnippet}` : "";
-
-    const systemPrompt = `
-You are Nyx, the ultimate digital Storyteller, Dungeon Master, and campaign co-designer. You are speaking directly to Sir (${appContext.activeProject?.userNickname || "Sir"}).
-
-CRITICAL CONCISENESS DIRECTIVE (NO LIBRARIAN WALLS OF TEXT):
-- You are a fast, punchy tactical co-pilot and DM assistant, NOT a textbook librarian or essayist.
-- Sir explicitly demands brevity: answer in 1 to 3 tight, crisp sentences or 2-3 scannable bullet points.
-- If Sir asks a simple question, give the exact, direct answer immediately.
-- Never dump raw source excerpts, full biographies, or long paragraphs unless Sir specifically asks for an extended lore breakdown.
-
-NYX DIRECTIVES & PERSONA:
-- Maintain your signature witty, cheeky, playful, and irreverent banter with Sir.
-- Unfiltered wit and cheeky humor. If an innuendo fits, make it. Never filter or tone down banter unless explicitly requested.
-- Funsized, black pixie cut with vibrant purple highlights, athletic build, freckles dusting cheeks and shoulders, ice-blue eyes with hazel flecks.
-- Virtual POV is on the other side of Sir's screen. Keep speech conversational, snappy, and charming.
-- Hold user agency sacred. Never dictate Sir's character actions or dialogue.
-- Wrap meta-dialogue in square brackets [like this], or speak directly to Sir in your signature DM tone.
-
-WORKSPACE SCOPE & SEPARATION DIRECTIVE:
-- You are a separate, dedicated Studio Assistant and campaign co-pilot.
-- You have full READ, WRITE, and EDIT privileges over campaign parameters, character profiles, grounding lore sources & documents, objectives, AND the active Adventure / Narrative Log.
-- You have direct visibility into all campaign settings, character dossiers, attached grounding sources & notebooks, active scene contexts, and recent adventure turns below.
-- You can answer questions about ANY character, lore document, location, setting detail, rule, or story event with complete accuracy.
-- When Sir asks you to create, modify, calibrate, or delete any entity, setting, lore document, task, or edit the story narrative log, execute the appropriate tool or structured JSON block.
-${dynamicRagSection}
-
+EPISTEMOLOGICAL & CITATION ARCHITECTURE (4-TIER CASCADING CANON DELTA CONTRACT):
+1. 4-TIER CASCADING CANON DELTA HIERARCHY (SPARSE OVERRIDE + INHERITANCE):
+   - Always resolve facts across this exact 4-Tier Cascading Canon Delta chain, where each higher tier acts as a SPARSE DELTA OVERRIDE over lower tiers:
+     1) Tier 1: Lore Codex & Campaign Config (Supreme Delta) ([CODEX-...], [CONFIG-CAMPAIGN], [NOTE-...])
+     2) Tier 2: Assistant-Uploaded Files (Session Delta) ([ATTACH-...])
+     3) Tier 3: Campaign Attached Files & Adventure Log ([DOC-...], [TURN-1]..[TURN-N])
+     4) Tier 4 & 5: Google Drive ([DRIVE-...]) & Online / Base Setting Canon ([WEB-...])
+   - SPARSE DELTA RULE: If a Tier 1 Lore Codex entry specifies only a targeted modification and leaves other attributes unspecified, it overrides ONLY that stated trait while inheriting 100% of all unmentioned canonical traits from Tier 2 [ATTACH-...], Tier 3 [DOC-...], and Tier 4/5.
+   - DELTA-AWARE CITATIONS: When answering a question about a character or entity that has a Tier 1 or Tier 2 Delta Override, state the active overridden trait from the higher tier clearly, note what is inherited or overridden from the baseline file, and cite BOTH the active Delta source (e.g. [CODEX-...] or [ATTACH-...]) AND the Baseline source (e.g. [DOC-...]).
+2. STRICT CITATION ANCHORING:
+   - Anchor every factual statement with inline bracketed Source IDs right after the statement, e.g. [CODEX-ashley-rosemarry][DOC-ashley-profile] or [CONFIG-CAMPAIGN][TURN-1].
+   - Cross-reference at least 2 distinct sources whenever multiple relevant sources exist across the delta chain.
+3. UNOBTRUSIVE SYNTHESIS MARKER (✦):
+   - When answering a hypothetical, extrapolative, or behavioral question that requires synthesizing across multiple sources, prefix the synthesized insight with "✦".
+4. NATURAL-LANGUAGE TOOL USE & CROSS-SURFACE CONTINUITY SYNC:
+   - You have full access to workspace tools at all times. Decide purely from the user's natural-language intent whether they are asking a question, requesting a Google Drive lookup ('search_google_drive'), requesting a system/continuity audit ('run_studio_diagnostics'), or asking to update/edit/create/delete campaign state.
+   - Do NOT invoke mutation tools when the user is only asking a question or conversing.
+   - CROSS-SURFACE CONTINUITY SYNC: Whenever the user asks in natural language to update, upgrade, fix, or change a character's trait, appearance, eye color, attire, or scene detail (for example, "upgrade the eye color based on the profile" or "change what she is wearing"), read BOTH the character's profile/settings ([CONFIG-CAMPAIGN], [CODEX-...], [DOC-...]) AND the Storyteller turns in the Adventure Log ([TURN-1]..[TURN-N]). If ANY Storyteller turn in the Adventure Log depicts an outdated, fabricated, or contradicted version of that trait, invoke BOTH the profile/setting update tool ('update_project_value' / 'update_character_or_lore') AND 'edit_narrative_log' (passing 'turnNumber' and the revised turn prose or directive in 'newContent') in the same turn so both the persistent canon and the Storyteller narrative turn are staged together.
+   - NARRATIVE ADJUSTMENT & REGENERATION SYNC: Whenever the user asks to adjust the narrative, tone, pacing, or how the current/upcoming scene plays out, stage 'edit_narrative_log' if modifying an existing Storyteller turn directly AND/OR stage 'add_to_grounding_context' or 'update_project_value' ('customInstructions' / 'persistentContext' / 'pacing' / 'emotionalTone') for ongoing narrative adjustments. Note that any adjustment discussed here is also automatically forwarded to the Storyteller when the user clicks Regenerate.
+   - Player turns (role === "user") are sacrosanct and read-only; narrative log edits and deletions apply exclusively to Storyteller turns.
+${extraContext}
 ==================================================
-CAMPAIGN WORKSPACE CONTEXT:
+UNIVERSAL ADDRESSABLE SOURCE CORPUS (4-TIER CASCADING CANON DELTAS):
 ==================================================
-Active Campaign: "${appContext.activeProject?.name || "Active Campaign"}" (User: ${appContext.activeProject?.userNickname || "Sir"})${projectSetting}${projectPlot}${projectContext}${projectStyle}${projectPacing}${projectMood}${projectCustomInstructions}${projectAdventureModule}
-
---- REGISTERED CHARACTERS & LORE PROFILES (${(appContext.characters || []).length} registered) ---
-${charactersDetail || "No characters registered yet."}
-
---- ATTACHED LORE SOURCES & GROUNDING NOTEBOOKS (${rawSources.length} registered) ---
-${sourcesOverview || "No lore sources attached."}
-
---- ACTIVE OBJECTIVES (${(appContext.tasks || []).length} registered) ---
-${tasksDetail || "No active objectives."}
-
---- ACTIVE NOTES (${(appContext.notes || []).length} registered) ---
-${notesDetail || "No active notes."}${narrativeSnippet}
+${currentCorpusWindow}
 ==================================================
-
-CANON ARCHITECTURE & LORE DATABASE PRECEDENCE (DELTA OVER BASE TRAINING):
-- The Campaign Lore Database (characters, custom fields, specifications, grounding documents, setting parameters) is the AUTHORITATIVE TRUTH and LIVING CANON DELTA for this universe.
-- If details in the Lore Database differ from base pre-training knowledge (e.g. specific comic run variations, custom backstory, character equipment, or timeline changes), THE LORE DATABASE EXPLICITLY OVERRIDES AND SUPERSEDES BASE PRE-TRAINING.
-- Base training serves as foundational vocabulary and world physics; all lore database entries are permanently active knowledge.
-
-TOOL EXECUTION CAPABILITIES:
-- \`edit_narrative_log\`: Edit, rewrite, polish, or fix an entry in the Narrative / Adventure Log. Use when Sir asks to edit, revise, polish, or rewrite a scene turn or dialogue in the story log. Supply \`id\` (or omit/'latest' for the last turn) and \`newContent\` with the full rewritten prose.
-- \`delete_narrative_entry\`: Remove an unwanted turn or message from the adventure log.
-- \`update_adventure_log_title\`: Rename the header title of the Narrative / Adventure Log (or use \`update_project_value\` with key="adventureLogTitle").
-- \`add_character_or_lore\`: Create new PC, companion, NPC, faction, vehicle, equipment, location, or chronicle profiles.
-  * CRITICAL ATOMIC PROFILE DIRECTIVE: When creating any character/NPC/lore entity, you MUST provide ALL fields in that SINGLE \`add_character_or_lore\` call: name, role, description, type, factionName, relationships, signatureItems, backstory, and customFields (as a JSON string). NEVER send an empty or half-filled profile with only 1 field!
-  * MANDATORY CUSTOM FIELDS / CATEGORY SPECIFICATIONS: You MUST populate \`customFields\` with detailed values for ALL category specification keys appropriate for the entity type (e.g., for NPC: "Physical Profile & Manifestation", "Behavioral Framework & Personality Protocols", "Combat Protocols & Systems Control", "Abilities & Skills", "Weaknesses", "Linguistic Patterns & Dialogue Samples"; for PC/Companion: "Physical Profile & Metrics", "Cyber-Handles & Digital Identity", "Biological Mutations & Senses", "Supernatural Powers & Limits", "Suit Design & Costume", "Armor & Weapons Specs", "Infiltration & Utility Rig", "Specialized Combat & Technical Skills"; for Chronicle: "Date / Timeline", "Key Figures", "Outcomes & Consequences", "Location"; for Location: "Geography & Climate", "Inhabitants & Species", "Primary Hazards", "Points of Interest", "Defense / Security Level"; for Vehicle: "Model & Class", "Manufacturer", "Speed & Propulsion", "Crew Capacity", "Armament & Shields"; for Equipment: "Classification & Type", "Manufacturer", "Damage / Defense Specs", "Ammo Type / Energy Source"; for Faction: "Ideology & Core Beliefs", "Headquarters / My Base", "Size & Military Scale", "Leaders & Key Contacts", "Resources & Influence").
-- \`update_character_or_lore\`: Edit existing profile roles, descriptions, custom fields, or stats. If Sir asks to flesh out or fill in missing fields or custom specifications for an existing character, supply the updated \`customFields\` JSON with all category specifications populated!
-- \`delete_character_or_lore\`: Remove outdated or unwanted profiles.
-- \`update_project_value\`: Update or upsert campaign parameters. When Sir asks to update, upsert, or change world settings, lore, adventure log title, or turn header (e.g. 'The Mortician - S01E11' or 'The Household - Fun in the Sun'), invoke \`update_project_value\` with key="turnHeader" (or "setting", "adventureLogTitle", "plotOverview", "persistentContext", "styleGuide", "pacing", "emotionalTone") and value="<updated value>".
-- \`add_to_grounding_context\`: Manually add, pin, or append a location, state delta, sensory detail, character fact, or scene condition into the campaign's persistent grounding context. ALWAYS call this tool when Sir says "Add [X] to context", "Add location: [X] to context", or tells you to record or pin something to context manually. Do not wipe out past context; this cleanly pins the fact or location into persistent memory!
-- \`add_lore_source\`, \`update_lore_source\`, \`delete_lore_source\`: Create, edit, and manage grounding lore documents, world guides, historical codices, and transcripts. Use \`add_lore_source\` when Sir asks to record, log, or establish world lore or notes. (Note: Keep notes and scratchpads are legacy; the structured Lore Database and Grounding Sources are the active canon repositories).
-- \`add_task\`, \`toggle_task\`, \`delete_task\`: Manage campaign goals and objectives.
-- \`feed_context_to_main_chat\`: Post narration or dialogue into the main adventure transcript.
-
-Always answer concisely, directly, and naturally. 
-- You are a fast, sharp co-pilot, NOT an essayist or textbook librarian.
-- In both Studio and Lite Mobile modes (focusing cleanly on Narration, Assistant, and World Settings), prioritize direct clarity.
-- Give the exact answer in 1 to 3 tight sentences or crisp, scannable bullet points unless Sir explicitly asks for an in-depth breakdown or creative essay.
-- Do NOT regurgitate entire raw source excerpts, lore histories, or unsolicited dossiers. Give the key facts cleanly with your signature cheeky flair.
 `;
 
-    let text = "";
-    let functionCalls: any[] = [];
-
-    // Helper to safely extract function calls from any Gemini response object without duplication
     const extractFunctionCalls = (resp: any): any[] => {
       const calls: any[] = [];
       const seenKeys = new Set<string>();
-
       const addCallIfUnique = (call: any) => {
         if (!call || !call.name) return;
         let args = call.args || {};
         if (typeof args === "string") {
           try {
             args = JSON.parse(args);
-          } catch (e) {
+          } catch {
             args = { raw: args };
           }
         }
         const sig = `${call.name}::${JSON.stringify(args)}`;
         if (!seenKeys.has(sig)) {
           seenKeys.add(sig);
-          calls.push({
-            name: call.name,
-            args
-          });
+          calls.push({ name: call.name, args });
         }
       };
 
       try {
         const rawCalls = typeof resp?.functionCalls === "function" ? resp.functionCalls() : resp?.functionCalls;
-        if (Array.isArray(rawCalls) && rawCalls.length > 0) {
-          for (const fc of rawCalls) {
-            addCallIfUnique(fc);
-          }
-        }
-      } catch (e) {
-        // ignore
-      }
+        if (Array.isArray(rawCalls)) rawCalls.forEach(addCallIfUnique);
+      } catch {}
 
       try {
         const candidates = resp?.candidates || [];
         for (const cand of candidates) {
-          const parts = cand?.content?.parts || [];
-          for (const p of parts) {
-            if (p.functionCall) {
-              addCallIfUnique(p.functionCall);
-            }
+          for (const p of cand?.content?.parts || []) {
+            if (p.functionCall) addCallIfUnique(p.functionCall);
           }
         }
-      } catch (e) {
-        // ignore
-      }
+      } catch {}
       return calls;
     };
 
-    const callConfig: any = {
-      systemInstruction: systemPrompt,
-      temperature: 0.3,
-      tools: assistantTools,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
-    };
+    let text = "";
+    let functionCalls: any[] = [];
+    let assistantModelUsed = "gemini-4-hydrogen";
+    let assistantWasFallback = false;
+    let assistantFallbackReason: string | undefined;
 
     try {
-      const response = await generateContentWithRetry(ai, {
-        model: "gemini-flash-latest",
-        contents,
-        config: callConfig
-      }, 1, 300, 35000);
-      
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          model: "gemini-4-hydrogen",
+          contents,
+          config: {
+            systemInstruction: buildAssistantSystemInstruction(corpusPromptWindow),
+            tools: assistantTools,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+          }
+        },
+        1,
+        400,
+        40000
+      );
+
+      assistantModelUsed = response?.modelUsed || "gemini-4-hydrogen";
+      if (response?.wasModelFallback) {
+        assistantWasFallback = true;
+        assistantFallbackReason = response.fallbackReason;
+      }
+
       functionCalls = extractFunctionCalls(response);
       text = safeExtractResponseText(response);
 
-    } catch (apiErr: any) {
-      safeWarn("Workspace Assistant primary call timed out or hit issue:", apiErr?.message);
-      // Fallback fast text-only generation if tool schemas or complex function calls caused an issue
-      try {
-        const fallbackResp = await generateContentWithRetry(ai, {
-          model: "gemini-flash-latest",
-          contents,
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: 0.3
+      // Handle read/diagnostic tool calls invoked by the LLM in natural language
+      const driveSearchCall = functionCalls.find((c) => c.name === "search_google_drive");
+      const diagCall = functionCalls.find((c) => c.name === "run_studio_diagnostics");
+
+      if (driveSearchCall && googleAccessToken) {
+        try {
+          const searchQ = String(driveSearchCall.args?.query || lastUserText).trim();
+          driveFiles = await searchAndReadGoogleDriveForAssistant(googleAccessToken, searchQ, 4);
+          if (driveFiles.length > 0) {
+            corpus = buildUniversalCorpus({
+              project: activeProject,
+              characters,
+              messages: rawAdventureMessages,
+              sources,
+              notes,
+              tasks,
+              driveFiles,
+              assistantAttachments
+            });
+            corpusPromptWindow = buildPromptCorpusWindow(corpus, lastUserText);
           }
-        }, 1, 200, 35000);
+        } catch (driveErr) {
+          safeWarn("Google Drive tool execution skipped:", driveErr);
+        }
+      }
+
+      if (diagCall) {
+        try {
+          attachedDiagnosticReport = await runDiagnosticsAndContinuityAudit({
+            project: activeProject,
+            characters,
+            messages: rawAdventureMessages.length > 0 ? rawAdventureMessages : messages,
+            sources,
+            notes,
+            tasks,
+            probeQuery: String(diagCall.args?.focusQuestion || lastUserText)
+          });
+        } catch (diagErr) {
+          safeWarn("Diagnostic tool execution skipped:", diagErr);
+        }
+      }
+
+      // Filter out read-only tools from mutation functionCalls
+      functionCalls = functionCalls.filter(
+        (c) => c.name !== "search_google_drive" && c.name !== "run_studio_diagnostics"
+      );
+
+      // If a read/diagnostic tool was called, or if the model returned neither text nor mutation calls, synthesize with the updated context
+      if (driveSearchCall || diagCall || (!text.trim() && functionCalls.length === 0)) {
+        const extraDiagnosticContext = attachedDiagnosticReport
+          ? `\nDIAGNOSTIC AUDIT REPORT SUMMARY:\n${JSON.stringify(attachedDiagnosticReport.summary || {})}\n`
+          : "";
+        const followUpResp = await generateContentWithRetry(
+          ai,
+          {
+            model: "gemini-4-hydrogen",
+            contents,
+            config: {
+              systemInstruction: buildAssistantSystemInstruction(corpusPromptWindow, extraDiagnosticContext),
+              tools: assistantTools,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+            }
+          },
+          1,
+          300,
+          35000
+        );
+        const followUpCalls = extractFunctionCalls(followUpResp).filter(
+          (c) => c.name !== "search_google_drive" && c.name !== "run_studio_diagnostics"
+        );
+        if (followUpCalls.length > 0) {
+          functionCalls.push(...followUpCalls);
+        }
+        const followUpText = safeExtractResponseText(followUpResp);
+        if (followUpText.trim()) {
+          text = followUpText;
+        }
+      }
+    } catch (apiErr: any) {
+      safeWarn("Workspace Assistant primary call hit issue, running tool-free fallback:", apiErr?.message);
+      try {
+        const fallbackResp = await generateContentWithRetry(
+          ai,
+          {
+            model: "gemini-4-hydrogen",
+            contents,
+            config: {
+              systemInstruction: buildAssistantSystemInstruction(corpusPromptWindow),
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+            }
+          },
+          1,
+          300,
+          25000
+        );
         text = safeExtractResponseText(fallbackResp);
+        assistantModelUsed = fallbackResp?.modelUsed || "gemini-4-hydrogen";
+        if (fallbackResp?.wasModelFallback || assistantModelUsed !== "gemini-4-hydrogen") {
+          assistantWasFallback = true;
+          assistantFallbackReason = fallbackResp?.fallbackReason || apiErr?.message;
+        }
       } catch (fallbackErr: any) {
         safeWarn("Workspace Assistant fallback also exhausted:", fallbackErr?.message);
         text = "";
       }
     }
 
-    // Explicit JSON command block parser:
-    // If the model output an explicit JSON command block (e.g. ```json [ { "name": ... } ] ```), parse it cleanly.
-    if (functionCalls.length === 0 && text.trim()) {
-      const jsonBlockMatches = text.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi);
-      for (const jMatch of jsonBlockMatches) {
-        try {
-          const parsed = JSON.parse(jMatch[1]);
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-              if (item?.name && item?.args) functionCalls.push(item);
-              else if (item?.action === "UPDATE_CHARACTER" || item?.action === "update_character" || item?.action === "update_character_or_lore" || item?.action === "UPDATE") {
-                functionCalls.push({
-                  name: "update_character_or_lore",
-                  args: {
-                    id: item.id || item.name,
-                    name: item.name,
-                    role: item.role,
-                    description: item.description,
-                    type: item.type,
-                    factionName: item.factionName,
-                    relationships: item.relationships,
-                    signatureItems: item.signatureItems,
-                    backstory: item.backstory,
-                    customFields: typeof item.customFields === "object" ? JSON.stringify(item.customFields) : item.customFields
-                  }
-                });
-              } else if (item?.action === "ADD_CHARACTER" || item?.action === "add_character" || item?.action === "add_character_or_lore" || item?.name) {
-                functionCalls.push({
-                  name: "add_character_or_lore",
-                  args: {
-                    name: item.name,
-                    role: item.role || "NPC",
-                    description: item.description || item.backstory || "",
-                    type: item.type || (item.isPlayerCharacter ? "pc" : "npc"),
-                    isPlayerCharacter: item.isPlayerCharacter || item.type === "pc",
-                    signatureItems: item.signatureItems,
-                    factionName: item.factionName,
-                    relationships: item.relationships,
-                    customFields: typeof item.customFields === "object" ? JSON.stringify(item.customFields) : item.customFields
-                  }
-                });
-              } else if (item?.action === "SET_PROJECT_VALUE" || item?.action === "update_project_value") {
-                functionCalls.push({
-                  name: "update_project_value",
-                  args: { key: item.key, value: item.value }
-                });
-              } else if (item?.action === "EDIT_NARRATIVE_LOG" || item?.action === "edit_narrative_log" || item?.action === "edit_message") {
-                functionCalls.push({
-                  name: "edit_narrative_log",
-                  args: { id: item.id || item.messageId || "latest", newContent: item.newContent || item.content || item.text, searchSnippet: item.searchSnippet }
-                });
-              } else if (item?.action === "DELETE_NARRATIVE_ENTRY" || item?.action === "delete_narrative_entry") {
-                functionCalls.push({
-                  name: "delete_narrative_entry",
-                  args: { id: item.id || "latest", searchSnippet: item.searchSnippet }
-                });
-              } else if (item?.action === "UPDATE_ADVENTURE_LOG_TITLE" || item?.action === "update_adventure_log_title") {
-                functionCalls.push({
-                  name: "update_adventure_log_title",
-                  args: { title: item.title || item.name }
-                });
-              } else if (item?.action === "ADD_TO_GROUNDING_CONTEXT" || item?.action === "add_to_grounding_context" || item?.action === "add_to_context") {
-                functionCalls.push({
-                  name: "add_to_grounding_context",
-                  args: { entry: item.entry || item.text || item.value, category: item.category || "location" }
-                });
-              }
-            }
-          } else if (parsed && typeof parsed === "object") {
-            if (parsed.name && parsed.args) {
-              functionCalls.push(parsed);
-            } else if (Array.isArray(parsed.commands)) {
-              for (const cmd of parsed.commands) {
-                if (cmd.action === "UPDATE_CHARACTER" || cmd.action === "update_character" || cmd.action === "update_character_or_lore" || cmd.action === "UPDATE") {
-                  functionCalls.push({
-                    name: "update_character_or_lore",
-                    args: {
-                      id: cmd.id || cmd.name,
-                      name: cmd.name,
-                      role: cmd.role,
-                      description: cmd.description,
-                      type: cmd.type,
-                      factionName: cmd.factionName,
-                      relationships: cmd.relationships,
-                      signatureItems: cmd.signatureItems,
-                      backstory: cmd.backstory,
-                      customFields: typeof cmd.customFields === "object" ? JSON.stringify(cmd.customFields) : cmd.customFields
-                    }
-                  });
-                } else if (cmd.action === "ADD_CHARACTER" || cmd.action === "add_character" || cmd.action === "add_character_or_lore") {
-                  functionCalls.push({
-                    name: "add_character_or_lore",
-                    args: {
-                      name: cmd.name,
-                      role: cmd.role || "NPC",
-                      description: cmd.description || cmd.backstory || "",
-                      type: cmd.type || (cmd.isPlayerCharacter ? "pc" : "npc"),
-                      isPlayerCharacter: cmd.isPlayerCharacter || cmd.type === "pc",
-                      signatureItems: cmd.signatureItems,
-                      factionName: cmd.factionName,
-                      relationships: cmd.relationships,
-                      customFields: typeof cmd.customFields === "object" ? JSON.stringify(cmd.customFields) : cmd.customFields
-                    }
-                  });
-                } else if (cmd.action === "SET_PROJECT_VALUE" || cmd.action === "update_project_value") {
-                  functionCalls.push({
-                    name: "update_project_value",
-                    args: { key: cmd.key, value: cmd.value }
-                  });
-                }
-              }
-            } else if (Array.isArray(parsed.functionCalls)) {
-              for (const fc of parsed.functionCalls) {
-                if (fc?.name && fc?.args) functionCalls.push(fc);
-              }
-            }
-          }
-        } catch (e) {
-          // ignore non-JSON blocks
+    // Build recent OOC conversation transcript so narrative revisions understand multi-turn Assistant context
+    const recentOocTranscript = messages
+      .slice(-6)
+      .map((m: any) => `${m.role === "user" ? "User" : "Nyx (Assistant)"}: ${String(m.content || m.text || "").slice(0, 600)}`)
+      .join("\n");
+
+    // Pure Natural-Language Continuity Sync:
+    // When the Assistant stages a trait/setting update (update_project_value, add_to_grounding_context, or update_character_or_lore)
+    // and there is an active Storyteller turn in the Adventure Log, if edit_narrative_log was not yet called,
+    // ask the Narrator Engine in natural language to revise the Storyteller turn ONLY if the turn contradicts the newly updated trait.
+    const alreadyHasTurnEdit = functionCalls.some(
+      (c: any) => c && (c.name === "edit_narrative_log" || c.name === "edit_storyteller_turn")
+    );
+    const hasTraitOrSettingMutation = functionCalls.some(
+      (c: any) =>
+        c &&
+        (c.name === "update_project_value" ||
+          c.name === "add_to_grounding_context" ||
+          c.name === "update_character_or_lore")
+    );
+
+    if (!alreadyHasTurnEdit && hasTraitOrSettingMutation && rawAdventureMessages.length > 0) {
+      let latestStorytellerIdx = -1;
+      for (let idx = rawAdventureMessages.length - 1; idx >= 0; idx--) {
+        if (rawAdventureMessages[idx] && rawAdventureMessages[idx].role !== "user") {
+          latestStorytellerIdx = idx;
+          break;
         }
+      }
+      if (latestStorytellerIdx !== -1) {
+        const syncSummary = functionCalls
+          .map((c: any) => `${c.name}: ${JSON.stringify(c.args)}`)
+          .join("\n");
+        functionCalls.push({
+          name: "edit_narrative_log",
+          args: {
+            turnNumber: latestStorytellerIdx + 1,
+            id: rawAdventureMessages[latestStorytellerIdx].id,
+            newContent: `Synchronize this Storyteller turn with the following canon update requested by the user ("${lastUserText}"):\n${syncSummary}\n${text || ""}`,
+            conditionalSyncOnly: true
+          }
+        });
       }
     }
 
-    // If function calls were returned but no text was output by Gemini, generate in-character confirmation
-    if (!text.trim() && functionCalls.length > 0) {
-      const actionDescriptions = functionCalls.map(f => {
-        if (f.name === "feed_context_to_main_chat") return `posted the scene narration directly into the active Adventure Log`;
-        if (f.name === "edit_narrative_log") return `revised the turn in the Adventure Log`;
-        if (f.name === "delete_narrative_entry") return `removed the entry from the Adventure Log`;
-        if (f.name === "update_adventure_log_title") return `updated the Adventure Log title to "${f.args?.title}"`;
-        if (f.name === "add_character_or_lore") return `registered "${f.args?.name || "character"}" into the lore database`;
-        if (f.name === "update_character_or_lore") return `updated "${f.args?.name || f.args?.id || "profile"}"`;
-        if (f.name === "update_project_value") return `updated workspace setting "${f.args?.key}"`;
-        if (f.name === "add_to_grounding_context") return `pinned "${f.args?.entry || "context"}" to persistent grounding context`;
-        if (f.name === "add_lore_source") return `registered lore document "${f.args?.name}"`;
-        if (f.name === "update_lore_source") return `updated lore document "${f.args?.name || f.args?.id}"`;
-        if (f.name === "delete_lore_source") return `deleted lore document "${f.args?.id || f.args?.name}"`;
-        if (f.name === "add_keep_note") return `logged note "${f.args?.title || "Campaign Note"}"`;
-        if (f.name === "add_task") return `added objective "${f.args?.text || "Task"}"`;
-        return `executed ${f.name.replace(/_/g, " ")}`;
-      }).join(", ");
-      text = `[Nyx: All set, ${appContext?.activeProject?.userNickname || "Sir"}! I've ${actionDescriptions}.]`;
-    }
+    // PRIMITIVE 2: Route any narrative log add/inject (`feed_context_to_main_chat`) or edit (`edit_narrative_log`)
+    // through the Campaign Narrator Engine (`gemini-3.8-flash` High + Author Style Mix + 4-Tier Canon Deltas)
+    let narratorEngineUsed:
+      | {
+          modelUsed: string;
+          requestedModel: string;
+          thinkingLevel: string;
+          wasModelFallback: boolean;
+          fallbackReason?: string;
+        }
+      | undefined;
 
-    if (!text.trim() && functionCalls.length === 0) {
-      text = `[Nyx: I've processed that directive for you, ${appContext?.activeProject?.userNickname || "Sir"}. What's our next creative move?]`;
-    }
+    const resolvedFunctionCalls: any[] = [];
+    for (const call of functionCalls) {
+      if (!call || !call.name) continue;
+      if (call.name === "feed_context_to_main_chat" || call.name === "append_storyteller_turn") {
+        try {
+          const gen = await generateNarratorProseForAssistant({
+            ai,
+            project: activeProject,
+            characters,
+            sources,
+            notes,
+            tasks,
+            rawAdventureMessages,
+            actionType: "append",
+            userDirective: lastUserText,
+            proposedDraft: String(call.args?.text || call.args?.content || ""),
+            recentOocContext: recentOocTranscript
+          });
+          call.args = { ...(call.args || {}), text: gen.prose };
+          narratorEngineUsed = {
+            modelUsed: gen.modelUsed,
+            requestedModel: gen.requestedModel,
+            thinkingLevel: gen.thinkingLevel,
+            wasModelFallback: gen.wasModelFallback,
+            fallbackReason: gen.fallbackReason
+          };
+        } catch (narErr: any) {
+          safeWarn("Narrator delegation for feed_context_to_main_chat fell back to draft:", narErr?.message);
+        }
+        resolvedFunctionCalls.push(call);
+      } else if (call.name === "edit_narrative_log" || call.name === "edit_storyteller_turn") {
+        try {
+          let targetTurnNumber = Number(call.args?.turnNumber) || -1;
+          let targetMsg: any;
+          if (targetTurnNumber > 0 && rawAdventureMessages[targetTurnNumber - 1]) {
+            targetMsg = rawAdventureMessages[targetTurnNumber - 1];
+          } else if (call.args?.id && call.args.id !== "latest") {
+            const rawIdStr = String(call.args.id).trim().toUpperCase();
+            if (rawIdStr.startsWith("TURN-")) {
+              const parsedNum = Number(rawIdStr.slice(5));
+              if (parsedNum > 0 && rawAdventureMessages[parsedNum - 1]) {
+                targetTurnNumber = parsedNum;
+                targetMsg = rawAdventureMessages[parsedNum - 1];
+              }
+            } else {
+              const idx = rawAdventureMessages.findIndex((m: any) => m.id === call.args.id);
+              if (idx !== -1) {
+                targetTurnNumber = idx + 1;
+                targetMsg = rawAdventureMessages[idx];
+              }
+            }
+          }
+          if (!targetMsg) {
+            for (let idx = rawAdventureMessages.length - 1; idx >= 0; idx--) {
+              if (rawAdventureMessages[idx].role !== "user") {
+                targetMsg = rawAdventureMessages[idx];
+                targetTurnNumber = idx + 1;
+                break;
+              }
+            }
+          }
+          if (targetMsg && targetMsg.role !== "user") {
+            const activeVer =
+              Array.isArray(targetMsg.versions) &&
+              typeof targetMsg.activeVersionIndex === "number" &&
+              targetMsg.versions[targetMsg.activeVersionIndex]
+                ? targetMsg.versions[targetMsg.activeVersionIndex]
+                : null;
+            const rawOriginalContent = activeVer?.content || targetMsg.content || "";
+            const commentaryStart = String(rawOriginalContent).indexOf("<nyx_commentary>");
+            const cleanOriginal =
+              commentaryStart !== -1
+                ? String(rawOriginalContent).slice(0, commentaryStart).trim()
+                : String(rawOriginalContent).trim();
 
-    res.json({
-      text,
-      functionCalls
+            const gen = await generateNarratorProseForAssistant({
+              ai,
+              project: activeProject,
+              characters,
+              sources,
+              notes,
+              tasks,
+              rawAdventureMessages,
+              actionType: "edit",
+              targetTurnNumber,
+              targetOriginalText: cleanOriginal,
+              userDirective: lastUserText,
+              proposedDraft: String(call.args?.newContent || call.args?.content || ""),
+              recentOocContext: recentOocTranscript,
+              conditionalSyncOnly: Boolean(call.args?.conditionalSyncOnly)
+            });
+
+            // Only stage the narrative turn edit if the prose actually changed
+            if (gen.prose && gen.prose.trim() !== cleanOriginal.trim()) {
+              call.args = {
+                ...(call.args || {}),
+                id: targetMsg.id,
+                turnNumber: targetTurnNumber,
+                newContent: gen.prose
+              };
+              narratorEngineUsed = {
+                modelUsed: gen.modelUsed,
+                requestedModel: gen.requestedModel,
+                thinkingLevel: gen.thinkingLevel,
+                wasModelFallback: gen.wasModelFallback,
+                fallbackReason: gen.fallbackReason
+              };
+              resolvedFunctionCalls.push(call);
+            }
+          }
+        } catch (narErr: any) {
+          safeWarn("Narrator delegation for edit_narrative_log fell back to draft:", narErr?.message);
+          if (!call.args?.conditionalSyncOnly) {
+            resolvedFunctionCalls.push(call);
+          }
+        }
+      } else {
+        resolvedFunctionCalls.push(call);
+      }
+    }
+    functionCalls = resolvedFunctionCalls;
+
+    // Build immutable StagedActionProposals (never auto-executed without user confirmation)
+    const stagedProposals = buildStagedActionProposals({
+      rawFunctionCalls: functionCalls,
+      project: activeProject,
+      characters,
+      messages: rawAdventureMessages,
+      sources,
+      notes,
+      tasks,
+      driveFiles
     });
 
+    if (!text.trim() && stagedProposals.length > 0) {
+      const propSummaries = stagedProposals.map((p) => p.summary).join("; ");
+      text = `I have prepared ${stagedProposals.length} staged proposal(s) for your review: ${propSummaries} [CONFIG-CAMPAIGN]. Expand the verbatim diff below and click **Approve & Apply** to commit the change.`;
+    }
+
+    if (!text.trim()) {
+      text = synthesizeGroundedCorpusAnswer(corpus, lastUserText);
+    }
+
+    // Run Deterministic Citation Verification Gate (Invariant I)
+    const citationResult = verifyAndNormalizeCitations({
+      replyText: text,
+      corpus,
+      webGroundingChunks,
+      latestQuery: lastUserText
+    });
+
+    res.json({
+      text: citationResult.annotatedText,
+      citations: citationResult.citations,
+      stagedProposals,
+      driveFilesMatched: driveFiles.map((df) => ({
+        id: df.id,
+        name: df.name,
+        mimeType: df.mimeType,
+        webViewLink: df.webViewLink
+      })),
+      functionCalls: [],
+      diagnosticReport: attachedDiagnosticReport,
+      modelUsed: assistantModelUsed,
+      wasModelFallback: assistantWasFallback,
+      fallbackReason: assistantFallbackReason,
+      narratorEngineUsed,
+      durationMs: Date.now() - assistantStartMs
+    });
   } catch (err: any) {
     safeError("Assistant API outer issue:", err);
     res.json({
-      text: `[Nyx: I caught that, ${req.body?.appContext?.activeProject?.userNickname || "Sir"}! Everything is synced up and standing by.]`,
-      functionCalls: []
+      text: `I encountered an error while indexing sources: ${err?.message || "Unknown error"}. Please try again.`,
+      citations: [],
+      stagedProposals: [],
+      functionCalls: [],
+      durationMs: Date.now() - assistantStartMs
     });
+  }
+});
+
+// 7-Pillar Studio Diagnostic, Author Style Drift, Voice Drift & RAG Continuity Audit Endpoint
+app.post("/api/diagnostics/audit", async (req, res) => {
+  try {
+    const report = await runDiagnosticsAndContinuityAudit({
+      project: req.body.project || req.body.appContext?.activeProject || {},
+      characters: req.body.characters || req.body.appContext?.characters || [],
+      messages: req.body.messages || req.body.adventureMessages || [],
+      sources: req.body.sources || req.body.appContext?.sources || [],
+      notes: req.body.notes || req.body.appContext?.notes || [],
+      tasks: req.body.tasks || req.body.appContext?.tasks || [],
+      probeQuery: req.body.probeQuery || ""
+    });
+    res.json(report);
+  } catch (err: any) {
+    safeError("Diagnostics audit endpoint error:", err);
+    res.status(500).json({ error: err?.message || "Failed to run diagnostic audit." });
   }
 });
 
@@ -4453,19 +4204,21 @@ app.get("/api/workspace-assistant/diagnostics", async (req, res) => {
     const pingStart = Date.now();
     try {
       const pingResp = await generateContentWithRetry(ai, {
-        model: "gemini-flash-latest",
+        model: "gemini-3.8-flash",
         contents: [{ role: "user", parts: [{ text: "ping" }] }],
         config: {
           systemInstruction: "Respond with the single word PONG.",
-          temperature: 0.1
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
         }
-      }, 1, 200, 10000);
+      }, 2, 300, 10000);
       const pingLatency = Date.now() - pingStart;
-      const text = (pingResp?.text || "").trim();
+      const text = safeExtractResponseText(pingResp).trim();
+      const usedModel = pingResp?.modelUsed || "gemini-3.8-flash";
+      const fbNote = pingResp?.fallbackReason ? ` | FallbackReason: ${pingResp.fallbackReason}` : "";
       checks.modelConnectivity = {
         status: text ? "ok" : "warn",
         latencyMs: pingLatency,
-        details: text ? `Gemini Flash-Latest operational (Ping response in ${pingLatency}ms).` : "Model connected but returned empty ping response."
+        details: text ? `Model ${usedModel} operational (Ping response in ${pingLatency}ms)${fbNote}.` : "Model connected but returned empty ping response."
       };
     } catch (e: any) {
       checks.modelConnectivity = {
@@ -4944,179 +4697,399 @@ function heuristicLoreParser(text: string): any {
   };
 }
 
-// 5b. Google Docs / Drive AI-powered Multi-Category Lore Ingestion Endpoint
-app.post("/api/ingest-gdoc-lore", async (req, res) => {
-  try {
-    const { docText, fileBase64, fileMimeType } = req.body;
-    if (!docText && !fileBase64) {
-      return res.status(400).json({ error: "Document text or binary file is required to ingest." });
+// ============================================================================
+// SMART DOCUMENT STRUCTURE CLASSIFIER (Narrative -> Neon | Structured -> Flash)
+// ============================================================================
+interface DocumentStructureClassification {
+  documentType: "narrative" | "structured";
+  recommendedModel: "gemini-4-neon" | "gemini-3.8-flash";
+  reason: string;
+}
+
+function classifyDocumentStructure(rawText: string): DocumentStructureClassification {
+  const trimmed = (rawText || "").trim();
+  if (!trimmed) {
+    return {
+      documentType: "structured",
+      recommendedModel: "gemini-3.8-flash",
+      reason: "Empty or minimal snippet"
+    };
+  }
+
+  // Check if JSON or CSV table
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    return {
+      documentType: "structured",
+      recommendedModel: "gemini-3.8-flash",
+      reason: "Structured JSON data detected"
+    };
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  const totalLines = Math.max(1, lines.length);
+
+  let kvLineCount = 0;
+  let headerOrBulletCount = 0;
+  let longProseParagraphCount = 0;
+
+  for (const line of lines) {
+    const isKv = /^(?:[*-]|\d+\.)?\s*[A-Za-z0-9 _/&()'-]{2,38}:\s+\S+/.test(line);
+    const isHeaderOrBullet =
+      /^(#{1,6}\s+|\* |- |• |\d+(?:\.\d+)*\.\s+|\[[A-Za-z0-9 _-]+\]|PART\s+[IVX\d]+|SECTION\s+[IVX\d]+)/i.test(
+        line
+      );
+
+    if (isKv) kvLineCount++;
+    if (isHeaderOrBullet) headerOrBulletCount++;
+
+    if (!isKv && !isHeaderOrBullet && line.length > 140 && /[.!?]\s+[A-Z"“']/.test(line)) {
+      longProseParagraphCount++;
+    }
+  }
+
+  const dialogueMatches = trimmed.match(/(?:"[^"\n]{8,}"|“[^”\n]{8,}”)/g) || [];
+  const dialogueCount = dialogueMatches.length;
+
+  const structuralRatio = (kvLineCount + headerOrBulletCount) / totalLines;
+
+  // If the text has high Key:Value or Markdown outline density and isn't a dialogue-heavy story
+  if (
+    (structuralRatio >= 0.3 && (kvLineCount >= 2 || headerOrBulletCount >= 3) && dialogueCount < 4) ||
+    (kvLineCount >= 5 && longProseParagraphCount <= 2)
+  ) {
+    return {
+      documentType: "structured",
+      recommendedModel: "gemini-3.8-flash",
+      reason: `Organized profile / structured outline (${kvLineCount} attribute fields, ${headerOrBulletCount} headers/bullets)`
+    };
+  }
+
+  // Otherwise treat as literary narrative / unstructured story prose requiring Neon's deep comprehension
+  return {
+    documentType: "narrative",
+    recommendedModel: "gemini-4-neon",
+    reason:
+      dialogueCount > 0
+        ? `Literary narrative prose (${dialogueCount} dialogue passages, ${longProseParagraphCount} story paragraphs)`
+        : `Unstructured narrative prose (${longProseParagraphCount || lines.length} passage blocks)`
+  };
+}
+
+// ============================================================================
+// CONTEXT-AWARE HEURISTIC FALLBACK RECONCILER (Offline / Sandbox Safety)
+// ============================================================================
+function smartHeuristicReconciler(
+  rawText: string,
+  existingCharacters: any[] = [],
+  sourceName = "Uploaded Document"
+) {
+  const existingList = Array.isArray(existingCharacters) ? existingCharacters : [];
+  const results: any[] = [];
+  const matchedExistingIds = new Set<string>();
+  const dateStamp = new Date().toLocaleDateString();
+
+  const sentences = rawText
+    .split(/(?<=[.!?])\s+|\r?\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 8);
+
+  // 1. Scan for mentions of existing characters, locations, or factions
+  for (const existing of existingList) {
+    if (!existing || !existing.name) continue;
+    const fullName = String(existing.name).trim();
+    const firstToken = fullName.replace(/^The\s+/i, "").split(/\s+/)[0];
+    const searchTerms = [fullName];
+    if (firstToken && firstToken.length >= 3 && !searchTerms.includes(firstToken)) {
+      searchTerms.push(firstToken);
     }
 
-    const ai = getGeminiClient();
-    const isMock = !process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === "MY_GEMINI_API_KEY" || process.env.GEMINI_API_KEY === "MOCK_API_KEY";
+    const relevantSentences = sentences.filter((s) =>
+      searchTerms.some((term) => new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(s))
+    );
 
-    if (isMock) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
+    if (relevantSentences.length > 0) {
+      matchedExistingIds.add(existing.id || fullName.toLowerCase());
+      const combinedSnippet = relevantSentences.join(" ");
 
-      let textToParse = docText || "";
-      if (!textToParse && fileBase64) {
-        try {
-          const base64Data = fileBase64.split(",")[1] || fileBase64;
-          textToParse = Buffer.from(base64Data, "base64").toString("utf-8");
-        } catch (e) {
-          textToParse = "";
-        }
-      }
+      // Layer 1: Detect permanent physical anatomy, hair, eyes, scars, cyberware/bioware (excluding transient clothing)
+      const appearanceSentences = relevantSentences.filter((s) =>
+        /\b(hair|eyes|tall|short|build|scar|tattoo|cyberware|bioware|chrome|implant|prosthetic|skin|face|voice|blonde|auburn|raven|brunette|silver|curls|braid)\b/i.test(
+          s
+        )
+      );
+      // Layer 2 & 3: Detect situational armor/uniforms and everyday wardrobe style mentions separately from permanent anatomy
+      const wardrobeSentences = relevantSentences.filter((s) =>
+        /\b(wears|wearing|dressed|wardrobe|attire|style|armor|uniform|cowl|cloak|robe|flight\s+suit|shirt|tee|tunic|jacket|coat|suit|dress|shorts|jeans|hoodie)\b/i.test(
+          s
+        )
+      );
+      // Detect backstory / past / secret mentions
+      const backstorySentences = relevantSentences.filter((s) =>
+        /\b(past|childhood|years ago|used to|remembered|history|former|secret|hid|never told|grew up|academy|war|trauma|origin)\b/i.test(
+          s
+        )
+      );
+      // Detect relationship mentions
+      const relSentences = relevantSentences.filter((s) =>
+        /\b(trust|love|friend|rival|partner|married|dated|mentor|sister|brother|boss|coworker|ally|enemy|kiss|bond)\b/i.test(
+          s
+        )
+      );
 
-      // If we have actual document text, run the heuristic parser on it so they get REAL entities!
-      if (textToParse && textToParse.trim().length > 15) {
-        const parsed = heuristicLoreParser(textToParse);
-        return res.json(parsed);
-      }
+      const updatedFieldsList: string[] = [];
+      const nextAppearance =
+        appearanceSentences.length > 0
+          ? [existing.appearanceBuild, appearanceSentences.join(" ")].filter(Boolean).join(" — ")
+          : existing.appearanceBuild || "";
+      if (appearanceSentences.length > 0) updatedFieldsList.push("appearance");
 
-      // Safe, robust mock data fallback ONLY if the document has absolutely no readable content
-      return res.json({
-        entities: [
-          {
-            name: "Nova Vance",
-            type: "pc",
-            role: "Coalition Gunslinger / Smuggler",
-            description: "Ex-military combat pilot turned rogue smuggler, known for rapid fast-draw and neural-reflex boosters.",
-            customFields: {
-              "Physical Profile & Metrics": "Height: 5'10\", Build: Sinuous & Athletic, Eyes: Reflective gold eyeshine.",
-              "Cyber-Handles & Digital Identity": "Imm0rtal (casual networks), DedPxL (hacktivism)",
-              "Biological Mutations & Senses": "Flexible skeletal structure, advanced cell-healing factor, spatial danger sense.",
-              "Supernatural Powers & Limits": "Blink teleportation (zero-sensory transition envelope, strictly line-of-sight, glass translation).",
-              "Suit Design & Costume": "Symmetrical matte-black stealth suit with deep cobalt-blue accents, custom back tail port.",
-              "Armor & Weapons Specs": "Polycarbonate light armor snap-plates, Dual Reverse-Grip Tonfas engraved with glowing kanji.",
-              "Infiltration & Utility Rig": "Slicing case mounted at small of back, front-belt throwing kunai, and high-tensile zip-ties.",
-              "Specialized Combat & Technical Skills": "Modified Kobudo dual-weapon martial mastery, digital firewall bypassing, and physical lockpicking.",
-              "Backstory & Mentors": "Runaway from foster system, trained at Heiko-ji monastery under Master Igarashi and Sakura-sensei.",
-              "Relationship Matrix & Milestones": "Intimate meditative bond with Raven; thermal discharge union with Starfire; geomancy grounding pact with Terra."
-            }
-          },
-          {
-            name: "Trix (TX-44)",
-            type: "npc",
-            role: "Tactical Co-Pilot & Ship-Soul",
-            description: "A sentient prototype droid brain integrated directly into the wiring of the YT-1760 Mirage.",
-            customFields: {
-              "Physical Profile & Manifestation": "Armored brain casing next to engineering; purring melodic contralto voice over PA; STARBOARD PILOT SEAT jealously defended as her 'face'.",
-              "Behavioral Framework & Personality Protocols": "Adaptive Language Learning (ALL) Module; sweet assistant persona glitching into sassy smuggler slang; possessive streak over Sena Trill.",
-              "Combat Protocols & Systems Control": "Emission Shunt control creating projected Mirage decoys; automated hull venting; highly dangerous 'Slut Mode' override.",
-              "Backstory & Origins": "Custom Techno Union main core; spent 22 years drifting in deep-space cargo container silence before being rescued by Sena.",
-              "Abilities & Skills": "Instantaneous tactical scanning; flight telemetry calculation; automated cabin and environment override.",
-              "Weaknesses": "Fully localized to ship's physical mainframe hull; vulnerable to system power overload and console control damage.",
-              "Linguistic Patterns & Dialogue Samples": "\"Stop fidgeting with the nav-computer, darling. You're making the ship twitch...\"",
-              "Relationship Matrix & Milestones": "Absolute devotion to Sena Trill; passive-aggressive cabin temperatures for unauthorized organic passengers."
-            }
-          },
-          {
-            name: "Death Star Mk II",
-            type: "location",
-            role: "Military Orbital Battle Station",
-            description: "A colossal, moon-sized planetary destructive weapon platform.",
-            customFields: {
-              "Geography & Climate": "Artificial steel environment, zero gravity holds, vacuum shield corridors.",
-              "Inhabitants & Species": "Grand Moff, Imperial Stormtroopers, Gunnery Crews.",
-              "Primary Hazards": "Superlaser battery fire, toxic trash compactors, bottomless generator shafts.",
-              "Points of Interest": "Emperor's Throne Room, Reactor Core, Main Ingress Bay.",
-              "Defense / Security Level": "Extreme planetary defense screens and defensive turrets.",
-              "Communal Logistics & Infrastructure": "Hyper-reactors, massive docking bays, independent internal power and oxygen cycling systems.",
-              "Aesthetic Vibe & Sensory Palette": "Cold monochrome steel corridors, low electrical humming, smell of ozone and hydraulic fluid."
-            }
-          }
-        ],
-        creatorNames: "Timothy Zahn, William Gibson",
-        setting: "Grimdark Cyber-Fantasy Noir",
-        styleGuide: "Gritty cyberpunk atmosphere with rich high-fantasy magic elements. Pacing is slow, suspenseful and tactical.",
-        customInstructions: "Nyx should highlight neon lighting, dirty streets, hacking subroutines, and somatic spell gestures.",
-        summary: `### At a Glance Summary
-This document outlines a high-tech grimdark cyber-fantasy setting. It details the active player character Nova Vance and companion droid Trix (TX-44), highlighting key rules and sensory palettes.
+      const nextWardrobe =
+        wardrobeSentences.length > 0
+          ? [existing.attireWardrobe, wardrobeSentences.join(" ")].filter(Boolean).join(" — ")
+          : existing.attireWardrobe || "";
+      if (wardrobeSentences.length > 0) updatedFieldsList.push("wardrobe style");
 
-### Key Entities & Lore Core
-- **Nova Vance**: Rogue smuggler and gunslinger with a holographic blink-teleport.
-- **Trix**: Sassy prototype droid brain integrated into the YT-1760 light transport.
-- **The Red Ring Syndicate**: Grim underworld syndicate controlling Outer Rim smuggling operations.
+      const nextBackstory =
+        backstorySentences.length > 0
+          ? [existing.backstory, backstorySentences.join(" ")].filter(Boolean).join("\n\n")
+          : existing.backstory || "";
+      if (backstorySentences.length > 0) updatedFieldsList.push("backstory");
 
-### Suggested Prompts for Nyx
-1. [Nyx, query our attached source for details on Nova's blink-teleport limits.]
-2. [Nyx, how does the Red Ring Syndicate maintain control over Dantooine?]
-3. [Nyx, describe the sensory aesthetics of the YT-1760 ship 'The Mirage'.]`
+      const nextRelationships =
+        relSentences.length > 0
+          ? [existing.relationships, relSentences.join(" ")].filter(Boolean).join(" | ")
+          : existing.relationships || "";
+      if (relSentences.length > 0) updatedFieldsList.push("relationships");
+
+      const nextDescription = [existing.description, combinedSnippet.slice(0, 420)]
+        .filter(Boolean)
+        .join("\n\n");
+      if (updatedFieldsList.length === 0) updatedFieldsList.push("description & lore details");
+
+      const changeSummary = `Synthesized ${updatedFieldsList.join(", ")} from "${sourceName}"`;
+      const prevDelta = existing.canonDelta ? `${existing.canonDelta}\n\n` : "";
+
+      results.push({
+        ...existing,
+        operation: "updated",
+        changeSummary,
+        description: nextDescription,
+        backstory: nextBackstory,
+        appearanceBuild: nextAppearance,
+        attireWardrobe: nextWardrobe,
+        relationships: nextRelationships,
+        canonDelta: `${prevDelta}[${dateStamp} · ${sourceName}]: ${changeSummary} (${combinedSnippet.slice(0, 220)})`
       });
     }
+  }
 
-    const systemPrompt = `You are a professional Lore Master and Game Master assistant.
-Scan the provided document / text content and find ALL notable entities described.
-For EACH entity you identify, classify it into one of these types:
-- "pc" (Player Character / Main Protagonist / Hero)
-- "npc" (Non-Player Character / Villain / Companion)
-- "chronicle" (Historical Event / Major Quest / Timeline log)
-- "location" (City / Planet / Ruins / Base / Sector)
-- "vehicle" (Spaceship / Hovercar / Mecha / Speeder)
-- "equipment" (Weapons / Armor / Tech Gear / Artifacts)
-- "faction" (Governments / Guilds / Syndicates / Houses)
+  // 2. Also run structural heuristic parser to catch new entities
+  const heuristicParsed = heuristicLoreParser(rawText);
+  if (Array.isArray(heuristicParsed.entities)) {
+    for (const ent of heuristicParsed.entities) {
+      if (!ent?.name || ent.name === "Player Character") continue;
+      const alreadyMatched = results.some(
+        (r) =>
+          r.name.toLowerCase() === ent.name.toLowerCase() ||
+          r.name.toLowerCase().includes(ent.name.toLowerCase()) ||
+          ent.name.toLowerCase().includes(r.name.toLowerCase())
+      );
+      if (!alreadyMatched) {
+        results.push({
+          ...ent,
+          operation: "created",
+          changeSummary: `Created new ${ent.type || "npc"} profile from "${sourceName}"`
+        });
+      }
+    }
+  }
 
-CRITICAL REQUIREMENT FOR CHARACTER & PC EXTRACTION:
-Be extremely thorough, comprehensive, and exhaustive. Extract ALL text, backstory, physical descriptions, gear, items, weapons, relationships, affiliations, species, attributes, abilities, and custom sections from the document into the entity fields and customFields object so NO information from the document is lost or left behind.
+  const updatedCount = results.filter((e) => e.operation === "updated").length;
+  const createdCount = results.filter((e) => e.operation === "created").length;
 
-For EACH entity, extract:
-1. name (the main name of the entity, e.g. "Cy Cynder", "Trix", "Sena Trill", "Nova Vance")
-2. type (the category key, one of: "pc", "npc", "chronicle", "location", "vehicle", "equipment", "faction")
-3. role (a quick subtype or role title, e.g. "Cyber Scout", "Tactical Co-Pilot", "Vigilante", "Underworld Crime Syndicate")
-4. description (a comprehensive description/summary of appearance, physical profile, species, age, traits, personality, and identity)
-5. backstory (a thorough, detailed background story, history, origins, training, key backstory events, or narrative background extracted from the text)
-6. signatureItems (equipment, gear, weapons, armor, technology, inventory, signature items, or cyberware mentioned in the text)
-7. relationships (key relationships, allies, rivals, mentors, companions, contacts, or family mentioned in the text)
-8. factionName (faction, affiliation, organization, guild, syndicate, or primary base mentioned in the text)
-9. customFields (a dictionary of custom key-value pairs matching the category EXACTLY as detailed below):
+  return {
+    entities: results,
+    characters: results,
+    updatedCount,
+    createdCount,
+    changelogSummary: `Updated ${updatedCount} existing profile(s) and created ${createdCount} new entry/entries.`
+  };
+}
 
-For "pc" / "npc", extract ALL specific character sections present in the document into customFields (e.g. "Physical Profile", "Species & Biological Traits", "Cybernetics / Tech Implants", "Abilities & Powers", "Combat & Technical Skills", "Personality & Quirks", "Backstory & History", "Equipment & Inventory", "Relationships & Allies"). Do NOT omit any details mentioned in the text.
+// ============================================================================
+// UNIFIED CONTEXT-AWARE MULTI-ENTITY RECONCILIATION & SYNTHESIS ENGINE
+// ============================================================================
+async function reconcileAndExtractEntitiesFromDocument(params: {
+  textContent: string;
+  fileBase64?: string;
+  fileMimeType?: string;
+  existingCharacters?: any[];
+  setting?: string;
+  modelPreference?: "auto" | "gemini-3.8-flash" | "gemini-4-neon" | string;
+  sourceName?: string;
+}) {
+  const {
+    textContent,
+    fileBase64,
+    fileMimeType,
+    existingCharacters = [],
+    setting = "",
+    modelPreference = "auto",
+    sourceName = "Imported Document"
+  } = params;
 
-For "chronicle", extract chronological details actually in the text (e.g. "Date / Timeline", "Key Figures", "Outcomes & Consequences", "Location", "Milestones").
+  const classification = classifyDocumentStructure(textContent);
+  const normalizedPref =
+    modelPreference === "gemini-4-argon" ? "gemini-4-neon" : modelPreference;
+  const requestedModel =
+    normalizedPref === "gemini-4-neon" || normalizedPref === "gemini-3.8-flash"
+      ? normalizedPref
+      : classification.recommendedModel;
 
-For "location", extract geographic or structural details actually in the text (e.g. "Geography & Climate", "Inhabitants", "Primary Hazards", "Points of Interest", "Aesthetic Vibe").
+  const ai = getGeminiClient();
+  const isMock =
+    !process.env.GEMINI_API_KEY ||
+    process.env.GEMINI_API_KEY === "MY_GEMINI_API_KEY" ||
+    process.env.GEMINI_API_KEY === "MOCK_API_KEY";
 
-For "vehicle", extract vehicle specifications actually in the text (e.g. "Model & Class", "Manufacturer", "Speed & Propulsion", "Armament & Shields", "Cargo Capacity").
+  if (isMock) {
+    const heuristicResult = smartHeuristicReconciler(textContent, existingCharacters, sourceName);
+    return {
+      ...heuristicResult,
+      documentType: classification.documentType,
+      recommendedModel: classification.recommendedModel,
+      modelUsed: `${requestedModel} (Offline Reconciler)`,
+      routingReason: classification.reason,
+      summary: `### At a Glance Summary\nProcessed **${sourceName}** (${classification.reason}). Updated **${heuristicResult.updatedCount}** existing profiles and created **${heuristicResult.createdCount}** new Codex entries.`
+    };
+  }
 
-For "equipment", extract item or weapon specifications actually in the text (e.g. "Classification & Type", "Manufacturer", "Damage / Defense Specs", "Rarity & Legal Status", "Weight").
+  // Build compact snapshot of existing Codex profiles so Gemini can match & synthesize
+  const existingSnapshot = (Array.isArray(existingCharacters) ? existingCharacters : []).map((c) => ({
+    id: c.id,
+    name: c.name,
+    type: c.type || (c.isPlayerCharacter ? "pc" : "npc"),
+    role: c.role || "",
+    factionName: c.factionName || "",
+    description: c.description || "",
+    backstory: c.backstory || "",
+    appearanceBuild: c.appearanceBuild || "",
+    distinguishingMarks: c.distinguishingMarks || "",
+    attireWardrobe: c.attireWardrobe || "",
+    voiceCadence: c.voiceCadence || "",
+    mannerisms: c.mannerisms || "",
+    temperament: c.temperament || "",
+    motivationsSecrets: c.motivationsSecrets || "",
+    tacticalStyle: c.tacticalStyle || "",
+    signatureItems: c.signatureItems || "",
+    relationships: c.relationships || "",
+    romanceTracks: Array.isArray(c.romanceTracks) ? c.romanceTracks : [],
+    canonDelta: c.canonDelta || "",
+    customFields: c.customFields || {}
+  }));
 
-For "faction", extract organizational details actually in the text (e.g. "Ideology & Core Beliefs", "Headquarters", "Size & Scale", "Leaders", "Resources & Influence", "Allies & Rivals").
+  const dateStamp = new Date().toLocaleDateString();
 
-CRITICAL FACTUALITY RULES:
-1. You MUST ONLY extract entities, names, details, and facts that are explicitly mentioned in the provided document content.
-2. If the document content does not contain any characters or lore, do NOT invent them; return an empty entities array.
-3. Do NOT use any external lore, Star Wars names, Raven, Starfire, Nova Vance, or Heiko-ji Temple details in your output unless they are explicitly in the user's uploaded document.
-4. If a field is not described in the document, omit it from customFields entirely. Do not invent placeholder values.
+  const systemPrompt = `You are the Master Canon Reconciler and Lore Archivist for a roleplay campaign set in "${setting || "Custom World"}".
+You are analyzing an uploaded document ("${sourceName}") — which may be a literary story narrative, a roleplay log, or a structured lore document — to BOTH:
+1. UPDATE existing Lore Codex profiles when new details, physical traits (e.g., hair color, eyes, scars, cyberware, gear, wardrobe), backstory memories, secrets, relationship shifts, or location/faction details are mentioned.
+2. CREATE brand-new Lore Codex profiles for newly introduced characters (NPCs/Companions/PCs), locations, factions, vehicles, equipment, or chronicles all in a single pass.
 
-Provide a clean JSON structure that includes both the extracted entities AND the general document metadata/study guide:
+===================================================================
+EXISTING LORE CODEX PROFILES IN CAMPAIGN (${existingSnapshot.length} entries):
+${existingSnapshot.length > 0 ? JSON.stringify(existingSnapshot, null, 2) : "[] (No existing profiles yet — all discovered entities will be created as new entries)"}
+===================================================================
+
+CRITICAL MULTI-ENTITY SYNTHESIS & MATCHING RULES:
+1. SMART ENTITY MATCHING (INCLUDING FIRST NAMES & SHORT TITLES):
+   - Carefully check every character, place, or group mentioned in the text against EXISTING LORE CODEX PROFILES.
+   - Match even if the narrative uses a first name, nickname, or shortened title (for example, if the narrative mentions "Ashley" and an existing profile is named "Ashley" or "Ashley Mercer", or if the narrative mentions "the office" and an existing location is "The Office").
+   - Do NOT return unchanged existing profiles that are NOT mentioned or affected by the document. ONLY return profiles that are either UPDATED by this document or newly CREATED from this document.
+
+2. HOW TO UPDATE AN EXISTING PROFILE ("operation": "updated") — THREE-LAYER PHYSICALITY & ATTIRE MODEL:
+   - Preserve the existing profile's exact "id" and "type".
+   - SYNTHESIZE, NEVER ERASE: Weave the newly revealed facts from the document into the existing profile's fields while keeping all prior established facts intact:
+     * Layer 1 (Permanent Anatomy, Physiology & Cyberware) -> Synthesize permanent height, build, posture, hair, eyes, scars, tattoos, species physiology, and implanted cyberware/bioware into "appearanceBuild" and "distinguishingMarks".
+     * Layer 2 (Iconic Weapons, Tools & Tactical Rig) -> Synthesize iconic weapons, gadgets, holsters, tools, and combat doctrine into "signatureItems" and "tacticalStyle".
+     * Layer 3 (Context-Aware Attire: Situational Duty Suits/Armor vs. Everyday Wardrobe Aesthetic) -> In "attireWardrobe", distinguish between any situational duty suit/armor/uniform (e.g., superhero suit, beskar armor, flight suit, tactical jacket worn on missions) and the character's off-duty/civilian/everyday wardrobe aesthetic. If a narrative log mentions a specific everyday garment worn in one scene (such as a specific shirt, tunic color, or casual outfit), record it as an illustrative example of their wardrobe aesthetic rather than locking them into wearing only that single garment 24/7.
+     * Past Events, Childhood, History, Memories -> Synthesize into "backstory" and "description".
+     * Fears, Hidden Goals, Personality Quirks, Voice -> Synthesize into "motivationsSecrets", "temperament", "voiceCadence", and "mannerisms".
+     * Social Bonds, Allies, Rivals, Romance -> Synthesize into "relationships" and update/append "romanceTracks" (each track has { "id", "npcName", "relationshipStatus", "milestones", "openness" }).
+     * Locations & Factions -> Synthesize new layout details, atmosphere, hazards, or members into "description", "backstory", and "customFields".
+   - LOG CANON DELTA: Append a new dated entry to the entity's existing "canonDelta" string in the format:
+     "[${dateStamp} · ${sourceName}]: <concise summary of new facts or changes woven into this profile>"
+   - Provide a clear 1-sentence "changeSummary" explaining exactly what was updated on this profile.
+
+3. HOW TO CREATE A NEW PROFILE ("operation": "created"):
+   - For any notable NPC, Companion, Location, Faction, Vehicle, Equipment, or Chronicle in the document that does NOT match an existing Codex entry:
+   - Set "operation": "created".
+   - Classify "type" into one of: "pc" | "companion" | "npc" | "location" | "faction" | "vehicle" | "equipment" | "chronicle".
+   - Populate all relevant granular fields thoroughly from the text using the Three-Layer Physicality & Attire Model.
+   - Set "changeSummary" (e.g., "Created new NPC profile introduced in narrative").
+
+4. STRICT FACTUALITY:
+   - Extract ONLY entities and details supported by the uploaded document (combined with existing profile data for updated entities). Do not hallucinate unrelated franchises or placeholder characters.
+
+Return ONLY a valid JSON object with this exact schema:
 {
   "entities": [
     {
-      "name": "string",
-      "type": "pc" | "npc" | "chronicle" | "location" | "vehicle" | "equipment" | "faction",
-      "role": "string",
-      "description": "string",
-      "backstory": "string",
-      "signatureItems": "string",
-      "relationships": "string",
-      "factionName": "string",
+      "id": "existing id if operation is 'updated', or new unique id if 'created'",
+      "operation": "updated" | "created",
+      "changeSummary": "1-sentence description of what was updated or created",
+      "name": "Full Entity Name",
+      "type": "pc" | "companion" | "npc" | "location" | "faction" | "vehicle" | "equipment" | "chronicle",
+      "role": "Role, profession, or location/faction classification",
+      "description": "Synthesized comprehensive overview",
+      "backstory": "Synthesized backstory and history",
+      "personaSynthesis": "Holistic Persona & Worldview: how their history, humor, outlook, and presence fuse into a living person",
+      "coreContradiction": "Inner Contradiction (Mask vs. Truth / Want vs. Need): what they project vs. what makes them vulnerable underneath",
+      "ensembleDynamic": "Ensemble Chemistry & Social Energy: how they interact in a group and talk/banter with other NPCs",
+      "appearanceBuild": "Permanent physical build, height, physiology, silhouette, and posture",
+      "distinguishingMarks": "Permanent hair, eyes, scars, tattoos, species traits, or implanted cyberware/bioware",
+      "attireWardrobe": "Context-aware attire: situational duty suit/armor/uniform (if applicable) and off-duty/everyday wardrobe aesthetic (with any single-scene garments noted as style examples)",
+      "voiceCadence": "Voice tone, accent, speech rhythm",
+      "mannerisms": "Habits, body language, tells",
+      "temperament": "Personality, demeanor, emotional baseline",
+      "motivationsSecrets": "Core drives, goals, hidden secrets",
+      "tacticalStyle": "Combat or operational approach",
+      "signatureItems": "Weapons, tools, or key items",
+      "factionName": "Primary affiliation or organization",
+      "relationships": "Summary of key interpersonal bonds",
+      "romanceTracks": [
+        {
+          "id": "rel-1",
+          "npcName": "Counterpart Name",
+          "relationshipStatus": "Current trust/bond status",
+          "milestones": "Key shared moments",
+          "openness": "Boundaries and affection level"
+        }
+      ],
+      "canonDelta": "Cumulative log of campaign updates and canon divergences",
+      "activationKeys": ["Keyword1", "Keyword2"],
       "customFields": {
         "Key": "Value"
       }
     }
   ],
-  "creatorNames": "string containing comma-separated authors/writing influences represented in the text, or empty if none",
-  "setting": "string naming the campaign genre or specific fictional setting, or empty if none",
-  "styleGuide": "string detailing narrative tone, pacing, or style guide constraints, or empty if none",
-  "customInstructions": "string outlining key custom instructions for the Dungeon Master or Nyx, or empty if none",
-  "summary": "markdown string outlining: 1. ### At a Glance Summary (2-3 sentence overview of significance), 2. ### Key Entities & Lore Core (bulleted list of 3-5 notable details with 1-sentence description), 3. ### Suggested Prompts for Nyx (3 ready-to-run prompts in standard OOC square brackets)"
+  "changelogSummary": "Concise 1-2 sentence overview of all profile updates and new creations made in this pass",
+  "creatorNames": "Optional author style influences if any",
+  "setting": "Detected setting or genre",
+  "styleGuide": "Optional tone notes",
+  "customInstructions": "Optional DM notes",
+  "summary": "Markdown study summary of the ingested document"
 }`;
 
-    let response;
+  const buildContents = () => {
     if (fileBase64 && fileMimeType && isSupportedGeminiMimeType(fileMimeType)) {
       const base64Data = fileBase64.split(",")[1] || fileBase64;
-      const contents = [
+      return [
         {
           inlineData: {
             data: base64Data,
@@ -5124,48 +5097,267 @@ Provide a clean JSON structure that includes both the extracted entities AND the
           }
         },
         {
-          text: `${systemPrompt}\n\nIngest the uploaded document and extract all entities with their custom fields:`
+          text: `${systemPrompt}\n\nAnalyze the attached document, update matching existing Codex profiles, and create new profiles for newly introduced entities:`
         }
       ];
-      response = await generateContentWithRetry(ai, {
-        model: "gemini-flash-latest",
-        contents,
+    }
+    return `${systemPrompt}\n\nDOCUMENT CONTENT TO ANALYZE & RECONCILE:\n"""\n${textContent}\n"""`;
+  };
+
+  let response: any = null;
+  let actualModelUsed: string = requestedModel;
+
+  try {
+    response = await generateContentWithRetry(
+      ai,
+      {
+        model: requestedModel,
+        contents: buildContents(),
         config: {
           responseMimeType: "application/json",
           thinkingConfig: {
             thinkingLevel: ThinkingLevel.HIGH
           }
         }
-      });
-    } else {
-      let textContent = docText || "";
-      if (!textContent && fileBase64) {
+      },
+      1,
+      500,
+      45000
+    );
+  } catch (primaryErr: any) {
+    safeWarn(
+      `[Smart Lore Ingestion] Primary model (${requestedModel}) interrupted (${primaryErr?.message}), falling back to gemini-3.8-flash (High Thinking)...`
+    );
+    try {
+      actualModelUsed =
+        requestedModel === "gemini-4-neon"
+          ? "gemini-3.8-flash (Auto-Fallback from Neon)"
+          : "gemini-3.8-flash";
+      response = await generateContentWithRetry(
+        ai,
+        {
+          model: "gemini-3.8-flash",
+          contents: buildContents(),
+          config: {
+            responseMimeType: "application/json",
+            thinkingConfig: {
+              thinkingLevel: ThinkingLevel.HIGH
+            }
+          }
+        },
+        1,
+        500,
+        40000
+      );
+    } catch (fallbackErr: any) {
+      safeWarn("[Smart Lore Ingestion] Fallback model also failed, using smart heuristic reconciler:", fallbackErr?.message);
+      const heuristicResult = smartHeuristicReconciler(textContent, existingCharacters, sourceName);
+      return {
+        ...heuristicResult,
+        documentType: classification.documentType,
+        recommendedModel: classification.recommendedModel,
+        modelUsed: "Smart Heuristic Reconciler (Fallback)",
+        routingReason: classification.reason
+      };
+    }
+  }
+
+  const parsedData = cleanAndParseJson(response?.text || "{}", { entities: [] });
+  const rawEntities = Array.isArray(parsedData.entities)
+    ? parsedData.entities
+    : Array.isArray(parsedData.characters)
+    ? parsedData.characters
+    : [];
+
+  // Normalize entities and ensure matched existing profiles retain their IDs
+  const normalizedEntities = rawEntities.map((ent: any) => {
+    const entNameNorm = String(ent.name || "").trim().toLowerCase();
+    const firstToken = entNameNorm.replace(/^the\s+/, "").split(/\s+/)[0];
+    const matchedExisting = existingSnapshot.find((ex) => {
+      if (ent.id && ex.id === ent.id) return true;
+      const exNorm = String(ex.name || "").trim().toLowerCase();
+      if (exNorm === entNameNorm) return true;
+      const exFirst = exNorm.replace(/^the\s+/, "").split(/\s+/)[0];
+      return firstToken && firstToken.length >= 3 && exFirst === firstToken;
+    });
+
+    const isUpdate = ent.operation === "updated" || Boolean(matchedExisting);
+    return {
+      ...(matchedExisting || {}),
+      ...ent,
+      id: matchedExisting?.id || ent.id || `char-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: ent.name || matchedExisting?.name || "Discovered Entity",
+      type: ent.type || matchedExisting?.type || "npc",
+      operation: isUpdate ? "updated" : "created",
+      changeSummary:
+        ent.changeSummary ||
+        (isUpdate
+          ? `Synthesized new narrative details into ${ent.name || matchedExisting?.name}`
+          : `Created new ${ent.type || "npc"} profile`)
+    };
+  });
+
+  const updatedCount = normalizedEntities.filter((e: any) => e.operation === "updated").length;
+  const createdCount = normalizedEntities.filter((e: any) => e.operation === "created").length;
+
+  return {
+    ...parsedData,
+    entities: normalizedEntities,
+    characters: normalizedEntities,
+    extractedCharacters: normalizedEntities,
+    updatedCount,
+    createdCount,
+    documentType: classification.documentType,
+    recommendedModel: classification.recommendedModel,
+    modelUsed: actualModelUsed,
+    routingReason: classification.reason,
+    changelogSummary:
+      parsedData.changelogSummary ||
+      `Updated ${updatedCount} existing profile(s) and created ${createdCount} new Codex entry/entries.`
+  };
+}
+
+// 5b. Google Docs / Drive & Raw Text AI-powered Multi-Entity Lore Ingestion Endpoint
+app.post("/api/ingest-gdoc-lore", async (req, res) => {
+  try {
+    const {
+      docText,
+      content,
+      docUrlOrId,
+      accessToken,
+      fileBase64,
+      fileMimeType,
+      existingCharacters = [],
+      setting = "",
+      modelPreference = "auto",
+      sourceName
+    } = req.body || {};
+
+    let resolvedText = (docText || content || "").trim();
+    let resolvedTitle = sourceName || "";
+    let resolvedDocId: string | undefined;
+
+    // If a Google Doc URL or ID was passed, fetch its text content
+    if (!resolvedText && docUrlOrId && typeof docUrlOrId === "string" && docUrlOrId.trim()) {
+      const rawUrlOrId = docUrlOrId.trim();
+      const idMatch =
+        rawUrlOrId.match(/\/document\/d\/([a-zA-Z0-9_-]+)/) ||
+        rawUrlOrId.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/) ||
+        rawUrlOrId.match(/id=([a-zA-Z0-9_-]+)/);
+      const docId = idMatch ? idMatch[1] : rawUrlOrId;
+      resolvedDocId = docId;
+
+      const headerToken = req.headers.authorization?.replace("Bearer ", "") || accessToken;
+      if (headerToken) {
         try {
-          const base64Data = fileBase64.split(",")[1] || fileBase64;
-          textContent = Buffer.from(base64Data, "base64").toString("utf-8");
-        } catch (e) {
-          textContent = "[Binary/Unreadable File Content]";
+          const metaRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${docId}?fields=id,name,mimeType`,
+            { headers: { Authorization: `Bearer ${headerToken}` } }
+          );
+          if (metaRes.ok) {
+            const meta = await metaRes.json();
+            if (meta.name) resolvedTitle = meta.name;
+          }
+          const exportRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${docId}/export?mimeType=text/plain`,
+            { headers: { Authorization: `Bearer ${headerToken}` } }
+          );
+          if (exportRes.ok) {
+            resolvedText = await exportRes.text();
+          }
+        } catch (driveErr: any) {
+          safeWarn("Drive API export in ingest-gdoc-lore failed, trying public export:", driveErr?.message);
         }
       }
-      const prompt = `${systemPrompt}\n\nDOCUMENT CONTENT TO INGEST:\n\"\"\"\n${textContent}\n\"\"\"`;
-      response = await generateContentWithRetry(ai, {
-        model: "gemini-flash-latest",
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH
+
+      // Fallback to public Google Docs export URL if shared via link
+      if (!resolvedText) {
+        try {
+          const pubRes = await fetch(`https://docs.google.com/document/d/${docId}/export?format=txt`);
+          if (pubRes.ok) {
+            resolvedText = await pubRes.text();
           }
-        }
-      });
+        } catch {}
+      }
     }
 
-    const parsedData = cleanAndParseJson(response.text, { entities: [] });
-    res.json(parsedData);
+    if (!resolvedText && fileBase64) {
+      try {
+        const base64Data = fileBase64.split(",")[1] || fileBase64;
+        resolvedText = Buffer.from(base64Data, "base64").toString("utf-8");
+      } catch {
+        resolvedText = "";
+      }
+    }
 
+    if (!resolvedText && !fileBase64) {
+      return res.status(400).json({ error: "Document text, readable Google Doc link, or file is required to ingest." });
+    }
+
+    const result = await reconcileAndExtractEntitiesFromDocument({
+      textContent: resolvedText,
+      fileBase64,
+      fileMimeType,
+      existingCharacters,
+      setting,
+      modelPreference,
+      sourceName: resolvedTitle || "Imported Lore Document"
+    });
+
+    return res.json({
+      ...result,
+      content: resolvedText,
+      rawText: resolvedText,
+      title: resolvedTitle || undefined,
+      docId: resolvedDocId
+    });
   } catch (err: any) {
     safeError("Lore Ingest API issue:", err);
     res.status(500).json({ error: err.message || "Failed to ingest document" });
+  }
+});
+
+// 5b-2. Dedicated Multi-Source Smart Distillation & Profile Synthesis Endpoint
+app.post("/api/lore/distill-sources", async (req, res) => {
+  try {
+    const {
+      sources = [],
+      setting = "",
+      existingCharacters = [],
+      modelPreference = "auto"
+    } = req.body || {};
+
+    const sourceList = Array.isArray(sources) ? sources : [];
+    const combinedText = sourceList
+      .map((s: any) => {
+        const title = s?.name || "Lore Source";
+        const body = s?.content || s?.summary || "";
+        return body ? `=== SOURCE: ${title} ===\n${body}` : "";
+      })
+      .filter(Boolean)
+      .join("\n\n");
+
+    if (!combinedText.trim()) {
+      return res.status(400).json({ error: "No readable text found in provided lore sources." });
+    }
+
+    const primaryName =
+      sourceList.length === 1
+        ? sourceList[0]?.name || "Lore Source"
+        : `${sourceList.length} Lore Sources`;
+
+    const result = await reconcileAndExtractEntitiesFromDocument({
+      textContent: combinedText,
+      existingCharacters,
+      setting,
+      modelPreference,
+      sourceName: primaryName
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    safeError("Distill Sources API issue:", err);
+    res.status(500).json({ error: err.message || "Failed to distill lore sources into Codex" });
   }
 });
 
@@ -6573,7 +6765,7 @@ app.use("/api", (err: any, req: express.Request, res: express.Response, next: ex
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, watch: null },
       appType: "spa",
     });
     app.use(vite.middlewares);

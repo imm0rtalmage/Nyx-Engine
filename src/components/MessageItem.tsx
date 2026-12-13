@@ -336,19 +336,63 @@ export const MessageItem = memo(function MessageItem({
                 </button>
 
                 {/* Model & Thinking indicator badge for turn */}
-                {(currentMsgForTurn.modelUsed || currentMsgForTurn.thinkingLevel) && (
-                  <span className="hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-900/80 border border-slate-800 text-[9px] font-mono text-slate-400">
-                    <span className={currentMsgForTurn.modelUsed?.includes("argon") ? "text-indigo-300 font-semibold" : "text-purple-300 font-semibold"}>
-                      {currentMsgForTurn.modelUsed?.includes("argon") ? "4.0 Argon" : "3.8 Flash"}
+                {(currentMsgForTurn.modelUsed || currentMsgForTurn.thinkingLevel) && (() => {
+                  const mUsed = String(currentMsgForTurn.modelUsed || "");
+                  const isFallback =
+                    Boolean(currentMsgForTurn.wasModelFallback) ||
+                    mUsed.includes("lite") ||
+                    mUsed.includes("offline");
+                  const modelLabel = mUsed.includes("offline")
+                    ? "⚠️ Offline Fallback"
+                    : mUsed.includes("lite")
+                      ? "⚠️ 3.1 Flash-Lite (Fallback)"
+                      : mUsed.includes("hydrogen")
+                        ? isFallback ? "⚠️ 4.0 Hydrogen (Fallback)" : "4.0 Hydrogen"
+                        : mUsed.includes("3.5")
+                          ? isFallback ? "⚠️ 3.5 Flash (Fallback)" : "3.5 Flash"
+                          : mUsed.includes("3.7")
+                            ? isFallback ? "⚠️ 3.7 Flash (Fallback)" : "3.7 Flash"
+                            : mUsed.includes("3.6")
+                              ? isFallback ? "⚠️ 3.6 Flash (Fallback)" : "3.6 Flash"
+                              : mUsed.includes("3-flash") || mUsed.includes("3.0")
+                                ? isFallback ? "⚠️ 3.0 Flash (Fallback)" : "3.0 Flash"
+                                : mUsed.includes("neon") || mUsed.includes("argon")
+                                  ? isFallback ? "⚠️ 4.0 Neon (Fallback)" : "4.0 Neon"
+                                  : isFallback ? `⚠️ ${mUsed} (Fallback)` : "3.8 Flash";
+                  return (
+                    <span
+                      className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[9px] font-mono ${
+                        isFallback
+                          ? "bg-amber-950/70 border-amber-500/60 text-amber-300"
+                          : "bg-slate-900/80 border-slate-800 text-slate-400"
+                      }`}
+                      title={
+                        currentMsgForTurn.fallbackReason ||
+                        (isFallback
+                          ? `Fallback model used: ${mUsed} (Requested: ${currentMsgForTurn.requestedModel || "gemini-3.8-flash"})`
+                          : `Model: ${mUsed}`)
+                      }
+                    >
+                      <span
+                        className={
+                          isFallback
+                            ? "text-amber-300 font-semibold"
+                            : mUsed.includes("neon") || mUsed.includes("argon")
+                              ? "text-indigo-300 font-semibold"
+                              : "text-purple-300 font-semibold"
+                        }
+                      >
+                        {modelLabel}
+                      </span>
+                      {currentMsgForTurn.thinkingLevel && (
+                        <>
+                          <span className="text-slate-600">•</span>
+                          <span className="text-slate-300">{currentMsgForTurn.thinkingLevel}</span>
+                        </>
+                      )}
                     </span>
-                    {currentMsgForTurn.thinkingLevel && (
-                      <>
-                        <span className="text-slate-600">•</span>
-                        <span className="text-slate-300">{currentMsgForTurn.thinkingLevel}</span>
-                      </>
-                    )}
-                  </span>
-                )}
+                  );
+                })()}
 
                 {msgSpeakers.length > 0 && (
                   <span className="text-[9px] text-purple-300/90 font-mono bg-purple-950/60 px-1.5 py-0.5 rounded border border-purple-800/40">

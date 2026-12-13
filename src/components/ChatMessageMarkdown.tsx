@@ -108,9 +108,9 @@ export const ChatMessageMarkdown = React.memo(function ChatMessageMarkdown({
         components={{
           // Paragraphs
           p: ({ children }) => (
-            <p className="mb-2.5 last:mb-0 leading-relaxed break-words">
+            <div className="mb-2.5 last:mb-0 leading-relaxed break-words">
               {children}
-            </p>
+            </div>
           ),
 
           // Bold / Strong
@@ -152,24 +152,24 @@ export const ChatMessageMarkdown = React.memo(function ChatMessageMarkdown({
 
           // Blockquotes
           blockquote: ({ children }) => (
-            <blockquote className={`border-l-2 ${accentClass} bg-slate-950/40 pl-3.5 py-1.5 my-2.5 italic text-slate-300/90 rounded-r-lg shadow-inner text-[0.95em]`}>
+            <blockquote className="border border-slate-800/80 bg-slate-900/40 px-4 py-2.5 my-3 italic text-slate-300/95 rounded-lg text-[0.95em]">
               {children}
             </blockquote>
           ),
 
           // Headings
           h1: ({ children }) => (
-            <h1 className="text-base font-bold text-slate-100 mt-4 mb-2 pb-1 border-b border-slate-800 tracking-wide">
+            <h1 className="text-base font-bold text-slate-100 mt-4 mb-2 pb-1 border-b border-slate-800 tracking-tight font-display">
               {children}
             </h1>
           ),
           h2: ({ children }) => (
-            <h2 className="text-sm font-bold text-slate-100 mt-3.5 mb-1.5 tracking-wide">
+            <h2 className="text-sm font-semibold text-slate-100 mt-3.5 mb-1.5 tracking-tight font-display">
               {children}
             </h2>
           ),
           h3: ({ children }) => (
-            <h3 className="text-xs font-semibold text-slate-200 mt-3 mb-1 uppercase font-mono tracking-wider">
+            <h3 className="text-xs font-semibold text-slate-200 mt-3 mb-1 tracking-tight font-display">
               {children}
             </h3>
           ),

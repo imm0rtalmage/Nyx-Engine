@@ -77,32 +77,24 @@ if (isFirebaseConfigured) {
 
     try {
       db = firestoreDatabaseId
-        ? initializeFirestore(app, {
-            localCache: persistentLocalCache({
-              tabManager: persistentSingleTabManager({})
-            })
-          }, firestoreDatabaseId)
+        ? initializeFirestore(
+            app,
+            {
+              localCache: memoryLocalCache(),
+              experimentalAutoDetectLongPolling: true,
+            },
+            firestoreDatabaseId
+          )
         : initializeFirestore(app, {
-            localCache: persistentLocalCache({
-              tabManager: persistentSingleTabManager({})
-            })
+            localCache: memoryLocalCache(),
+            experimentalAutoDetectLongPolling: true,
           });
     } catch {
       try {
-        db = firestoreDatabaseId
-          ? initializeFirestore(app, {
-              localCache: memoryLocalCache()
-            }, firestoreDatabaseId)
-          : initializeFirestore(app, {
-              localCache: memoryLocalCache()
-            });
-      } catch {
-        try {
-          db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
-        } catch (dbErr) {
-          console.warn("Firestore initialization error (falling back to local storage):", dbErr);
-          db = null;
-        }
+        db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+      } catch (dbErr) {
+        console.warn("Firestore initialization error (falling back to local storage):", dbErr);
+        db = null;
       }
     }
   } catch (appErr) {
@@ -127,47 +119,26 @@ let quotaExhaustedUntil = 0;
 
 export function isFirestoreQuotaExhausted(): boolean {
   if (!quotaExhausted) {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = sessionStorage.getItem("nyx_firestore_quota_exhausted");
-        if (stored) {
-          const resetTime = parseInt(stored, 10);
-          if (Date.now() < resetTime) {
-            quotaExhausted = true;
-            quotaExhaustedUntil = resetTime;
-            return true;
-          } else {
-            sessionStorage.removeItem("nyx_firestore_quota_exhausted");
-          }
-        }
-      } catch {}
-    }
     return false;
   }
   if (Date.now() > quotaExhaustedUntil) {
     quotaExhausted = false;
-    if (typeof window !== "undefined") {
-      try {
-        sessionStorage.removeItem("nyx_firestore_quota_exhausted");
-      } catch {}
-    }
     return false;
   }
   return true;
 }
 
-export function markFirestoreQuotaExhausted(cooldownMs: number = 3600000) {
+export function markFirestoreQuotaExhausted(cooldownMs: number = 60000) {
   const nextReset = Date.now() + cooldownMs;
   if (!quotaExhausted || nextReset > quotaExhaustedUntil) {
     quotaExhausted = true;
     quotaExhaustedUntil = nextReset;
     if (typeof window !== "undefined") {
       try {
-        sessionStorage.setItem("nyx_firestore_quota_exhausted", String(quotaExhaustedUntil));
         window.dispatchEvent(new CustomEvent("nyx:firestore-quota-exhausted", {
           detail: {
             exhaustedUntil: quotaExhaustedUntil,
-            message: "Firestore daily free write quota reached. Seamlessly running in Offline Local Mode."
+            message: "Firestore write rate limit reached; retrying automatically."
           }
         }));
       } catch {}
@@ -304,6 +275,7 @@ export function sanitizeForFirestore(obj: any): any {
 }
 
 export const cleanForFirestore = sanitizeForFirestore;
+export const stripUndefinedDeep = sanitizeForFirestore;
 
 // Safe Firestore and Auth Wrappers
 export const onAuthStateChanged = (

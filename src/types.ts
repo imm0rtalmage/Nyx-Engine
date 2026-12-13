@@ -6,6 +6,16 @@ export interface TokenBreakdown {
   totalTokens: number;      // Total tokens consumed for this turn
 }
 
+export interface GroundedSourceAttribution {
+  id: string;
+  name: string;
+  categoryLabel: string;
+  subjects: string[];
+  deliveryMode: "full_document" | "semantic_sections";
+  similarityScore: number;
+  sectionCount?: number;
+}
+
 export interface MessageVersion {
   id: string;
   content: string;
@@ -15,8 +25,14 @@ export interface MessageVersion {
   tokenBreakdown?: TokenBreakdown;
   speakerIds?: string[];
   contextEntities?: string[];
+  groundedSources?: GroundedSourceAttribution[];
   modelUsed?: string;
+  requestedModel?: string;
+  wasModelFallback?: boolean;
+  fallbackReason?: string;
   thinkingLevel?: string;
+  nyxCommentary?: string;
+  durationMs?: number;
 }
 
 export interface Message {
@@ -29,6 +45,7 @@ export interface Message {
   tokenBreakdown?: TokenBreakdown;
   speakerIds?: string[]; // IDs of CharacterProfiles speaking/mentioned in this dialogue box
   contextEntities?: string[]; // Snapshot of Lore Database entities injected into context during this turn
+  groundedSources?: GroundedSourceAttribution[]; // Workspace Sync documents semantically resolved for this turn
   projectId?: string;
   versions?: MessageVersion[];
   activeVersionIndex?: number;
@@ -37,7 +54,12 @@ export interface Message {
   isTimelineAnomaly?: boolean;
   retrySeconds?: number;
   modelUsed?: string;
+  requestedModel?: string;
+  wasModelFallback?: boolean;
+  fallbackReason?: string;
   thinkingLevel?: string;
+  nyxCommentary?: string;
+  durationMs?: number;
 }
 
 export interface RelationshipTrack {
@@ -70,10 +92,16 @@ export interface CharacterProfile {
   romanceTracks?: RelationshipTrack[]; // Romance and relationship tracker
   linkedLoreIds?: string[]; // Links to other lore entries (e.g. ship, companion, faction, etc.)
 
-  // Granular Character Accuracy Breakdown
+  // Living Persona Synthesis (Whole-Character Portrait)
+  personaSynthesis?: string; // Holistic Persona & Worldview: how history, humor, outlook, and presence fuse into a living person
+  coreContradiction?: string; // Inner Contradiction (Mask vs. Truth / Want vs. Need): what they project vs. what makes them vulnerable underneath
+  ensembleDynamic?: string; // Ensemble Chemistry & Social Energy: how they interact in a group and talk/banter with other NPCs
+
+  // Flexible Character Ingredients
   appearanceBuild?: string; // Physical build, height, silhouette, posture
   distinguishingMarks?: string; // Facial features, scars, eyes, hair, tattoos
   attireWardrobe?: string; // Everyday attire, armor layers, clothing style, colors
+  wardrobeMode?: "style_varied" | "fixed_costume"; // Whether attireWardrobe is a general clothing style to vary naturally across scenes (default) or a fixed iconic costume/uniform
   voiceCadence?: string; // Pitch, speed, accent, speech habits, dialogue tone
   mannerisms?: string; // Body language, nervous tics, physical habits, posture
   temperament?: string; // Temperament, emotional triggers, flaws, moral lines
@@ -108,11 +136,109 @@ export interface SyncActivityLog {
   message: string;
 }
 
+export type AssistantSourceType =
+  | "narrative_turn"
+  | "codex_profile"
+  | "assistant_upload"
+  | "campaign_doc"
+  | "google_drive"
+  | "keep_note"
+  | "campaign_setting"
+  | "web_canon";
+
+export interface AssistantCitation {
+  id: string; // Display index e.g. "1", "2"
+  sourceId: string; // Addressable corpus ID e.g. "TURN-14", "CODEX-char-1", "DOC-src-1", "DRIVE-1a2b", "WEB-1"
+  sourceType: AssistantSourceType;
+  sourceTitle: string; // Human-readable title
+  verbatimQuote: string; // Exact verbatim quote or passage from the source
+  deepLink: string; // External URL or internal workspace jump URI (internal://turn/14, internal://codex/id, etc.)
+  turnNumber?: number;
+  messageId?: string;
+  entityId?: string;
+  docId?: string;
+  driveFileId?: string;
+  driveMimeType?: string;
+  isSingleSourceUnique?: boolean; // True when fact uniquely exists in 1 narrative turn / note / doc
+}
+
+export interface AssistantClaimSegment {
+  text: string;
+  citationIds: string[]; // References AssistantCitation.id ("1", "2", etc.)
+  isSynthesized?: boolean; // Renders unobtrusive '✦' marker when synthesized across sources
+  synthesisRationale?: string; // Tooltip note explaining the cross-source synthesis
+}
+
+export type StagedProposalActionType =
+  | "update_project_value"
+  | "add_to_grounding_context"
+  | "add_character_or_lore"
+  | "update_character_or_lore"
+  | "delete_character_or_lore"
+  | "toggle_entity_in_scene"
+  | "add_lore_source"
+  | "update_lore_source"
+  | "delete_lore_source"
+  | "import_drive_file_to_lore"
+  | "sync_to_google_doc"
+  | "create_google_doc"
+  | "add_keep_note"
+  | "update_keep_note"
+  | "delete_keep_note"
+  | "add_task"
+  | "toggle_task"
+  | "delete_task"
+  | "edit_storyteller_turn"
+  | "delete_storyteller_turn"
+  | "append_storyteller_turn"
+  | "update_adventure_log_title"
+  | "stage_manuscript_draft";
+
+export interface StagedActionProposal {
+  id: string;
+  actionType: StagedProposalActionType;
+  badgeLabel:
+    | "CREATE"
+    | "UPDATE"
+    | "DELETE"
+    | "IMPORT FROM DRIVE"
+    | "SYNC TO DRIVE"
+    | "SCENE ROSTER"
+    | "MANUSCRIPT";
+  targetModule: string;
+  targetEntityName: string;
+  summary: string;
+  beforeVerbatim: string;
+  afterVerbatim: string;
+  args: Record<string, any>;
+  citationIds?: string[];
+  status: "pending" | "approved" | "rejected";
+  appliedTimestamp?: string;
+}
+
+
+export interface SemanticSectionEmbedding {
+  header: string;
+  text: string;
+  embedding: number[];
+}
+
+export interface SemanticIndexCard {
+  contentHash: string;
+  categoryLabel: string; // Open-ended AI descriptor: e.g., "Shared Story & Backstory", "Spaceship", "Location", "Character", "Vehicle", "World Lore"
+  subjects: string[]; // Open-ended entities covered: people, places, ships, vehicles, organizations, items, concepts
+  synopsis: string; // Dense 2-3 sentence canonical summary
+  semanticHooks: string[]; // Natural-language scene situations where this document matters
+  embedding?: number[]; // gemini-embedding-2 vector of the index card
+  sectionEmbeddings?: SemanticSectionEmbedding[]; // Context-enriched section embeddings for large (>18k char) documents
+  indexedAt?: string;
+}
+
 export interface LoreSource {
   id: string;
   name: string;
   type: "gdoc" | "local_file" | "url" | "text_snippet" | "photo";
-  category?: "narrative" | "character" | "world_lore" | "rules" | "module" | "other"; // Lore organization category
+  category?: "narrative" | "character" | "world_lore" | "rules" | "module" | "other" | string; // Lore organization category
   categories?: string[]; // Supporting multi-category classification
   content: string; // The parsed text/lore content
   summary?: string; // AI generated study guide summary
@@ -126,6 +252,7 @@ export interface LoreSource {
   isActive: boolean; // toggle whether this source is actively used in grounding
   gdocId?: string;  // Google Drive fileId for auto-syncing
   isIngesting?: boolean; // Indicates background ingestion is running
+  semanticIndex?: SemanticIndexCard; // AI-Native Semantic Index Card & Vector Embedding
   extra?: Record<string, any>;
 }
 
@@ -156,6 +283,7 @@ export interface Project {
   portraitPosition?: "left" | "right" | "alternating"; // Where portraits show up inside chat bubbles
   persistentContext?: string; // Editable context box that remains in context during every response
   persistentContextDocId?: string; // GDoc ID attached to persistent context
+  pastSessionTrivia?: string; // Silent background archive of past session conversation topics and episodic trivia (never injected as active scene prompts unless explicitly triggered)
   plotOverview?: string; // Place for storyteller plot overview
   linkedGDocs?: string[]; // Attached GDocs list
   stAuthorsMix?: string; // Mix of authors (e.g. Matt Mercer + Stephen King)
@@ -175,7 +303,8 @@ export interface Project {
   sparkCodexFolderId?: string;
   lastSparkSyncTimestamp?: string;
   strictPlayerAgency?: boolean; // When true (default), prevents AI from speaking for or controlling the player character
-  selectedModel?: "gemini-3.8-flash" | "gemini-4-argon" | string; // Active storyteller model (3.8 Flash vs 4.0 Argon)
+  extraSpicyMode?: boolean; // When true, unlocks heightened romantic/sensual heat in IC prose and spicy Nyx OOC commentary
+  selectedModel?: "gemini-4-hydrogen" | "gemini-3.8-flash" | "gemini-4-neon" | string; // Active storyteller model
   thinkingLevel?: "Low" | "Medium" | "High" | string; // Active reasoning budget (Low, Med, High)
   scene3DConfig?: Scene3DConfig; // 3D Narrative Diorama and Stage configuration
   show3DStage?: boolean; // When true, renders side-by-side split 3D diorama canvas
@@ -266,6 +395,7 @@ export const DEFAULT_INITIAL_PROJECT: Project = {
   narrationStyle: "Vivid novel-grade detail",
   narrativePerspective: "third_person",
   strictPlayerAgency: true,
+  extraSpicyMode: false,
   pacing: "Default to Author(s)",
   emotionalTone: "Default to Author(s)",
   canonSource: "Custom Core",
@@ -279,9 +409,10 @@ export const DEFAULT_INITIAL_PROJECT: Project = {
   chatBubbleStyle: "glass",
   sources: [],
   persistentContext: "",
+  pastSessionTrivia: "",
   plotOverview: "",
   turnHeader: "",
-  selectedModel: "gemini-3.8-flash",
+  selectedModel: "gemini-4-hydrogen",
   thinkingLevel: "Low",
   scene3DConfig: DEFAULT_SCENE_3D_CONFIG,
   show3DStage: false

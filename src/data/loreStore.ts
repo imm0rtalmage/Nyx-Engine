@@ -5,6 +5,7 @@ import {
   LoreFact, 
   LoreCategoryInfo 
 } from "./loreDatabase";
+import { safeLocalStorage } from "../store/CampaignStore";
 
 export type { LoreFact, LoreCategoryInfo };
 
@@ -27,17 +28,16 @@ function notifyStoreUpdated() {
 }
 
 /**
- * Load user-created custom categories from localStorage
+ * Load user-created custom categories from memory store
  */
 export function loadCustomCategories(): LoreCategoryInfo[] {
-  if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(STORAGE_CUSTOM_CATEGORIES);
+    const raw = safeLocalStorage.getItem(STORAGE_CUSTOM_CATEGORIES);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    console.warn("Failed to load custom lore categories from localStorage:", err);
+    console.warn("Failed to load custom lore categories:", err);
     return [];
   }
 }
@@ -46,7 +46,6 @@ export function loadCustomCategories(): LoreCategoryInfo[] {
  * Save or update a custom category
  */
 export function saveCustomCategory(category: LoreCategoryInfo): void {
-  if (typeof window === "undefined") return;
   try {
     const current = loadCustomCategories();
     const cleanId = category.id.toLowerCase().replace(/[^a-z0-9_-]/g, "");
@@ -66,7 +65,7 @@ export function saveCustomCategory(category: LoreCategoryInfo): void {
       updated = [...current, preparedCategory];
     }
 
-    localStorage.setItem(STORAGE_CUSTOM_CATEGORIES, JSON.stringify(updated));
+    safeLocalStorage.setItem(STORAGE_CUSTOM_CATEGORIES, JSON.stringify(updated));
     notifyStoreUpdated();
   } catch (err) {
     console.warn("Failed to save custom category:", err);
@@ -77,16 +76,15 @@ export function saveCustomCategory(category: LoreCategoryInfo): void {
  * Delete a custom category and optionally its custom facts
  */
 export function deleteCustomCategory(categoryId: string, deleteFacts = false): void {
-  if (typeof window === "undefined") return;
   try {
     const current = loadCustomCategories();
     const updated = current.filter(c => c.id.toLowerCase() !== categoryId.toLowerCase());
-    localStorage.setItem(STORAGE_CUSTOM_CATEGORIES, JSON.stringify(updated));
+    safeLocalStorage.setItem(STORAGE_CUSTOM_CATEGORIES, JSON.stringify(updated));
 
     if (deleteFacts) {
       const customFacts = loadCustomFacts();
       const keptFacts = customFacts.filter(f => f.category.toLowerCase() !== categoryId.toLowerCase());
-      localStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(keptFacts));
+      safeLocalStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(keptFacts));
     }
 
     notifyStoreUpdated();
@@ -99,14 +97,13 @@ export function deleteCustomCategory(categoryId: string, deleteFacts = false): v
  * Load user-created custom facts
  */
 export function loadCustomFacts(): LoreFact[] {
-  if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(STORAGE_CUSTOM_FACTS);
+    const raw = safeLocalStorage.getItem(STORAGE_CUSTOM_FACTS);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    console.warn("Failed to load custom lore facts from localStorage:", err);
+    console.warn("Failed to load custom lore facts:", err);
     return [];
   }
 }
@@ -115,7 +112,6 @@ export function loadCustomFacts(): LoreFact[] {
  * Save a newly added or updated custom fact
  */
 export function saveCustomFact(fact: LoreFact): void {
-  if (typeof window === "undefined") return;
   try {
     const current = loadCustomFacts();
     const existingIndex = current.findIndex(f => f.id === fact.id);
@@ -134,7 +130,7 @@ export function saveCustomFact(fact: LoreFact): void {
       updated = [factWithFlag, ...current];
     }
 
-    localStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updated));
+    safeLocalStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updated));
     notifyStoreUpdated();
   } catch (err) {
     console.warn("Failed to save custom fact:", err);
@@ -145,9 +141,8 @@ export function saveCustomFact(fact: LoreFact): void {
  * Load map of edited facts: factId -> Partial<LoreFact>
  */
 export function loadEditedFacts(): Record<string, Partial<LoreFact>> {
-  if (typeof window === "undefined") return {};
   try {
-    const raw = localStorage.getItem(STORAGE_EDITED_FACTS);
+    const raw = safeLocalStorage.getItem(STORAGE_EDITED_FACTS);
     if (!raw) return {};
     return JSON.parse(raw) || {};
   } catch (err) {
@@ -160,7 +155,6 @@ export function loadEditedFacts(): Record<string, Partial<LoreFact>> {
  * Save user edits to ANY fact (built-in or custom)
  */
 export function saveEditedFact(id: string, updates: Partial<LoreFact>): void {
-  if (typeof window === "undefined") return;
   try {
     // Check if it's already a custom fact
     const customFacts = loadCustomFacts();
@@ -173,7 +167,7 @@ export function saveEditedFact(id: string, updates: Partial<LoreFact>): void {
         ...updates,
         isEdited: true
       };
-      localStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updatedCustom));
+      safeLocalStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updatedCustom));
     } else {
       // It's a built-in fact being modified
       const edits = loadEditedFacts();
@@ -182,7 +176,7 @@ export function saveEditedFact(id: string, updates: Partial<LoreFact>): void {
         ...updates,
         isEdited: true
       };
-      localStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
+      safeLocalStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
     }
 
     notifyStoreUpdated();
@@ -195,9 +189,8 @@ export function saveEditedFact(id: string, updates: Partial<LoreFact>): void {
  * Load set of deleted fact IDs
  */
 export function loadDeletedFactIds(): Set<string> {
-  if (typeof window === "undefined") return new Set();
   try {
-    const raw = localStorage.getItem(STORAGE_DELETED_IDS);
+    const raw = safeLocalStorage.getItem(STORAGE_DELETED_IDS);
     if (!raw) return new Set();
     const arr = JSON.parse(raw);
     return new Set(Array.isArray(arr) ? arr : []);
@@ -211,25 +204,24 @@ export function loadDeletedFactIds(): Set<string> {
  * Delete a fact (removes custom fact, or adds built-in fact ID to deleted set)
  */
 export function deleteLoreFact(id: string): void {
-  if (typeof window === "undefined") return;
   try {
     // 1. If it's a custom fact, remove from custom list
     const customFacts = loadCustomFacts();
     const filteredCustom = customFacts.filter(f => f.id !== id);
     if (filteredCustom.length !== customFacts.length) {
-      localStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(filteredCustom));
+      safeLocalStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(filteredCustom));
     }
 
     // 2. Also record in deleted set so built-in or cached facts stay deleted
     const deletedIds = loadDeletedFactIds();
     deletedIds.add(id);
-    localStorage.setItem(STORAGE_DELETED_IDS, JSON.stringify(Array.from(deletedIds)));
+    safeLocalStorage.setItem(STORAGE_DELETED_IDS, JSON.stringify(Array.from(deletedIds)));
 
     // 3. Remove any pending edits
     const edits = loadEditedFacts();
     if (edits[id]) {
       delete edits[id];
-      localStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
+      safeLocalStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
     }
 
     notifyStoreUpdated();
@@ -242,18 +234,17 @@ export function deleteLoreFact(id: string): void {
  * Reset a modified built-in fact back to its factory default state
  */
 export function resetLoreFactToDefault(id: string): void {
-  if (typeof window === "undefined") return;
   try {
     const edits = loadEditedFacts();
     if (edits[id]) {
       delete edits[id];
-      localStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
+      safeLocalStorage.setItem(STORAGE_EDITED_FACTS, JSON.stringify(edits));
     }
 
     const deletedIds = loadDeletedFactIds();
     if (deletedIds.has(id)) {
       deletedIds.delete(id);
-      localStorage.setItem(STORAGE_DELETED_IDS, JSON.stringify(Array.from(deletedIds)));
+      safeLocalStorage.setItem(STORAGE_DELETED_IDS, JSON.stringify(Array.from(deletedIds)));
     }
 
     notifyStoreUpdated();
@@ -408,7 +399,7 @@ export function importLoreFacts(
 
   if (toAdd.length > 0) {
     const updated = [...toAdd, ...currentCustom];
-    localStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updated));
+    safeLocalStorage.setItem(STORAGE_CUSTOM_FACTS, JSON.stringify(updated));
     notifyStoreUpdated();
   }
 
